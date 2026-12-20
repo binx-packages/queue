@@ -555,3 +555,66 @@ fn test_a_worker_pushes_its_schedule() -> ! {
   w.stop()
   db.close()
 }
+
+// ------------------------------------------------------------ shards
+
+/*
+  Jobs on shards: each pushed with its customer's data, on that customer's
+  database, and run by that database's worker. Two databases of the test
+  server stand in for two servers.
+*/
+fn shard_url(n: Int) -> String {
+  "postgres://jobs:jobs@127.0.0.1:55433/jobs_shard_{n}?sslmode=disable"
+}
+
+fn test_jobs_on_shards() -> ! {
+  let admin = postgres.connect(url("public"))
+  for n in [1, 2] {
+    admin.run("drop database if exists jobs_shard_{n} with (force)")
+    admin.run("create database jobs_shard_{n}")
+  }
+  admin.close()
+
+  let db = postgres.shards([shard_url(1), shard_url(2)], 2)?
+  for shard in db.all() {
+    queue.install(shard)?
+    shard.run("create table orders (customer text)")?
+  }
+
+  for i in 0..20 {
+    let c = "customer-{i}"
+    db.on(c).transaction(fn(tx: postgres.Conn) -> ! {
+      tx.exec("insert into orders values ($1)", [c])?
+      queue.push(tx, queue.job("ok", c))?
+    })?
+  }
+
+  // Each database holds its customers' orders and their jobs, and its
+  // worker runs them.
+  var workers: List[queue.Running] = []
+  for n in [1, 2] {
+    workers.push(queue.worker(shard_url(n)).handle("ok", send_ok).poll_every(50).start()?)
+  }
+  var jobs = 0
+  for shard in db.all() {
+    let orders = shard.one("select count(*) as n from orders", [])?.int("n") ?? 0
+    let mine = shard.one("select count(*) as n from binx_jobs", [])?.int("n") ?? 0
+    assert(orders > 0)
+    assert_eq(mine, orders)
+    jobs += mine
+
+    let until = time.now_ms() + 5000
+    var waiting = mine
+    while waiting > 0 and time.now_ms() < until {
+      time.sleep(20)
+      waiting = shard.one("select count(*) as n from binx_jobs where state <> 'done'", [])?.int("n") ?? 0
+    }
+    assert_eq(waiting, 0)
+  }
+  assert_eq(jobs, 20)
+
+  for w in workers {
+    w.stop()
+  }
+  db.close()
+}

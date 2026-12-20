@@ -61,6 +61,7 @@ An example with most of it: [examples/receipts.bx](examples/receipts.bx).
 - [Trying again](#trying-again)
 - [Dead jobs](#dead-jobs)
 - [Schedules](#schedules)
+- [Shards](#shards)
 - [Stopping and crashes](#stopping-and-crashes)
 - [Tracing](#tracing)
 - [Tests](#tests)
@@ -191,6 +192,29 @@ let w = queue.worker(url)
 Rules have the 5 parts of cron: minute, hour, day of the month, month, day of the week (0 or 7 for Sunday), with `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/10`), and the names `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly`. As in cron, when both days are given, either one matches.
 
 Each worker checks its schedules every minute, and each run is pushed as a unique job for that minute: with 1 worker or 50, the report is made once. A rule that can't be read is an error when the worker is set up, not at 9:00.
+
+## Shards
+
+With data spread over several databases by [`postgres.shards`](https://github.com/binx-packages/postgres#shards), each database has its own jobs table, and a job goes where its data is, in the same transaction:
+
+```
+let db = postgres.shards([url_1, url_2, url_3], 10)?
+for shard in db.all() {
+  queue.install(shard)?
+}
+
+db.on(order.customer).transaction(fn(tx: postgres.Conn) -> ! {
+  tx.exec("insert into orders (id, customer) values ($1, $2)", ["{order.id}", order.customer])?
+  queue.push(tx, queue.job("send_receipt", json.encode(order)))?
+})?
+
+// One worker for each database.
+for url in [url_1, url_2, url_3] {
+  queue.worker(url).handle("send_receipt", send_receipt).start()?
+}
+```
+
+A busy customer's jobs never slow another database's, and a database that's down stops only its own jobs. Unique jobs are unique within their database. Put a schedule (`every`) on one database's worker only, or its job runs once per database.
 
 ## Stopping and crashes
 

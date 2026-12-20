@@ -1,6 +1,6 @@
 # queue
 
-Background jobs for [BinX](https://github.com/binx-lang/compiler) that survive restarts: kept in PostgreSQL by default, in SQLite, in MySQL or MariaDB ([queue-mysql](https://github.com/binx-packages/queue-mysql)), in Redis ([queue-redis](https://github.com/binx-packages/queue-redis)), in memory for tests, or in any store a backend package gives. Written in BinX.
+Background jobs for [BinX](https://github.com/binx-lang/compiler) that survive restarts: kept in PostgreSQL by default, in SQLite, in MySQL or MariaDB ([queue-mysql](https://github.com/binx-packages/queue-mysql)), in Redis ([queue-redis](https://github.com/binx-packages/queue-redis)), on a message broker (Amazon SQS, Beanstalkd, RabbitMQ or NATS JetStream, each its own package), in memory for tests, or in any store a backend package gives. Written in BinX.
 
 ```sh
 binx add github.com/binx-packages/queue
@@ -90,6 +90,10 @@ A store is where jobs are kept. The code that pushes and runs jobs is the same w
 | `queue.memory()` | In the program's memory: for tests, scripts and programs that can lose their jobs when they stop. |
 | `queue_mysql.on_mysql(url)?` | MySQL 8.0+ or MariaDB 10.6+, from the [queue-mysql](https://github.com/binx-packages/queue-mysql) package: jobs taken with `SKIP LOCKED`, pushed in your transaction with `queue_mysql.store(tx)`. No notifications: workers in other programs look on their timer. |
 | `queue_redis.on_redis(url)?` | Redis, Valkey or a Redis Cluster, from the [queue-redis](https://github.com/binx-packages/queue-redis) package: every change one Lua script, workers woken by pub/sub. |
+| `queue_sqs.on_sqs()?` | Amazon SQS, from the [queue-sqs](https://github.com/binx-packages/queue-sqs) package: a message broker (see [Stores on a message broker](#stores-on-a-message-broker)), with delays of any length. |
+| `queue_beanstalkd.on_beanstalkd(url)?` | Beanstalkd, from the [queue-beanstalkd](https://github.com/binx-packages/queue-beanstalkd) package: a broker with priorities, delays and time-to-run built in. |
+| `queue_rabbitmq.on_rabbitmq(url)?` | RabbitMQ, from the [queue-rabbitmq](https://github.com/binx-packages/queue-rabbitmq) package: a broker; quorum queues, delays without plugins. |
+| `queue_nats.on_nats(url)?` | NATS JetStream, from the [queue-nats](https://github.com/binx-packages/queue-nats) package: a broker; one work-queue stream, a heartbeat for long jobs. |
 
 If your database changes go through migrations, put `queue.schema()` (the SQL as text) in one, or call `queue.install(conn)?`: both are safe to run again. The tables carry their version (as the comment on `binx_jobs`): when it's already current, `install` only reads it, so starting a hundred programs at once doesn't run a single `ALTER` or wait behind a long transaction. When the tables need making or updating, programs installing at the same moment take turns (an advisory lock per schema), so none fails because another just made a table.
 
@@ -456,7 +460,7 @@ fn test_my_store() -> ! {
 
 ### Stores on a message broker
 
-A broker (Amazon SQS, Beanstalkd, RabbitMQ, NATS JetStream) delivers messages; it doesn't keep a table of jobs. A store built on one runs workers fully, and proves it with `queue.check_broker(s)?`, which checks what a worker needs:
+A broker ([Amazon SQS](https://github.com/binx-packages/queue-sqs), [Beanstalkd](https://github.com/binx-packages/queue-beanstalkd), [RabbitMQ](https://github.com/binx-packages/queue-rabbitmq), [NATS JetStream](https://github.com/binx-packages/queue-nats)) delivers messages; it doesn't keep a table of jobs. A store built on one runs workers fully, and proves it with `queue.check_broker(s)?`, which checks what a worker needs:
 
 - a job arrives whole: kind, payload, queue, tries, time limit and meta;
 - each queue keeps its own jobs, and delays are kept;

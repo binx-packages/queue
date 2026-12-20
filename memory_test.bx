@@ -23,3 +23,18 @@ fn test_jobs_due_together_run_in_the_order_pushed() -> ! {
   assert_eq(got[0].id, a)
   assert_eq(got[1].id, b)
 }
+
+// Jobs of the same priority run in the order they became due: a job pushed
+// with a delay runs after one pushed later without, once both are due.
+// (Covered here on purpose, not left to the timing of other tests.)
+fn test_the_memory_store_takes_the_earliest_due_first() -> ! {
+  let s = queue.memory()
+  let _ = queue.push(s, queue.job("k", "Quebec").delay(50))?
+  let _ = queue.push(s, queue.job("k", "Montreal"))?
+  time.sleep(150)
+  let claim = s.claim
+  let got = claim("default", 2)?
+  assert_eq(got.len(), 2)
+  assert_eq(got[0].payload, "Montreal")
+  assert_eq(got[1].payload, "Quebec")
+}

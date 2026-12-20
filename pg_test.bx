@@ -1,0 +1,308 @@
+import postgres
+import queue
+import time
+
+fn test_the_postgres_store() -> ! {
+  let s = queue.on_postgres(URL)?
+  queue.check_store(s)?
+  let close = s.close
+  close()
+}
+
+let URL = "postgres://jobs:jobs@127.0.0.1:55433/jobs?sslmode=disable"
+
+fn fresh(schema: String) -> postgres.Conn! {
+  let admin = postgres.connect(URL)
+  admin.run("drop schema if exists {schema} cascade; create schema {schema}")
+  admin.close()
+  let db = postgres.connect("{URL}&search_path={schema}")
+  queue.install(db)
+  db
+}
+
+fn test_jobs_pushed_in_a_transaction() -> ! {
+  let db = fresh("in_tx")
+  db.run("create table orders (id int)")
+
+  // Committed: both.
+  db.transaction(fn(tx: postgres.Conn) -> ! {
+    tx.exec("insert into orders values (1)", [])
+    queue.push(queue.postgres(tx), queue.job("receipt", "1"))
+  })
+  assert_eq(db.one("select count(*) as n from binx_jobs", []).int("n") ?? 0, 1)
+
+  // Rolled back: neither.
+  var failed = ""
+  db.transaction(fn(tx: postgres.Conn) -> ! {
+    tx.exec("insert into orders values (2)", [])
+    queue.push(queue.postgres(tx), queue.job("receipt", "2"))
+    error("the payment failed")
+  }) catch e {
+    failed = e.message
+  }
+  assert_eq(failed, "the payment failed")
+  assert_eq(db.one("select count(*) as n from binx_jobs", []).int("n") ?? 0, 1)
+
+  // A store on a connection can't wake workers.
+  let s = queue.postgres(db)
+  let wake = s.wake
+  match wake(["default"])? {
+    some(_) -> panic("no wake without a URL")
+    none -> {}
+  }
+  db.close()
+}
+
+fn test_jobs_from_the_first_version() -> ! {
+  // Rows pushed by version 1, before `options` existed, still run.
+  let db = fresh("v1_rows")
+  db.exec("insert into binx_jobs (kind, payload, options) values ('old', 'x', '')", [])
+  let s = queue.postgres(db)
+  let found = queue.list(s, "ready", "", 10)
+  assert_eq(found.len(), 1)
+  assert_eq(found[0].kind, "old")
+  assert_eq(queue.schema().contains("binx_queue_kv"), true)
+  db.close()
+}
+
+fn test_a_postgres_store_that_cant_connect() -> ! {
+  let r = match queue.on_postgres("postgres://jobs:wrong@127.0.0.1:55433/jobs?sslmode=disable") {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+  assert_eq(r.starts_with("postgres: "), true)
+}
+
+fn test_a_postgres_worker() -> ! {
+  let s = queue.on_postgres("{URL}&search_path=public")
+  let id = queue.push(s, queue.job("pg_ok", "").on_queue("pg-worker"))
+  let r = queue.worker(s).handle("pg_ok", fn(_j: queue.Job) -> ! {}).serve("pg-worker", 2).start()
+  let until = time.now_ms() + 5000
+  var st = "ready"
+  while st != "done" and time.now_ms() < until {
+    time.sleep(10)
+    st = (queue.find(s, id)? ?? panic("gone")).state
+  }
+  assert_eq(st, "done")
+  r.stop()
+  let close = s.close
+  close()
+}
+
+fn test_install_is_safe_to_run_again() -> ! {
+  let db = fresh("install_again")
+  queue.install(db)?
+  queue.install(db)?
+  db.close()
+}
+
+// Records the job's payload in a table whose key refuses a second copy:
+// a job run twice fails there.
+fn record_once(url: String) -> fn(queue.Job) -> ! {
+  fn(j: queue.Job) -> ! {
+    let db = postgres.connect(url)?
+    db.exec("insert into ran (payload) values ($1)", [j.payload]) catch e {
+      db.close()
+      return e
+    }
+    db.close()
+  }
+}
+
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let db = fresh("two_workers")
+  db.run("create table ran (payload text primary key)")?
+  let address = "{URL}&search_path=two_workers"
+  let s1 = queue.on_postgres(address)?
+  let s2 = queue.on_postgres(address)?
+  var ids: List[Int] = []
+  for i in 0..60 {
+    ids.push(queue.push(s1, queue.job("once", "job {i}").tries(1))?)
+  }
+  let a = queue.worker(s1).handle("once", record_once(address)).serve("default", 3).poll_every(20).start()?
+  let b = queue.worker(s2).handle("once", record_once(address)).serve("default", 3).poll_every(20).start()?
+
+  let until = time.now_ms() + 20_000
+  var done = 0
+  while done < 60 and time.now_ms() < until {
+    time.sleep(50)
+    done = db.one("select count(*) as n from binx_jobs where state = 'done'", [])?.int("n") ?? 0
+  }
+  assert_eq(done, 60)
+  assert_eq(db.one("select count(*) as n from ran", [])?.int("n") ?? 0, 60)
+  assert_eq(db.one("select count(*) as n from binx_jobs where state = 'dead'", [])?.int("n") ?? 0, 0)
+
+  a.stop()
+  b.stop()
+  for s in [s1, s2] {
+    let close = s.close
+    close()
+  }
+  db.close()
+}
+
+fn test_a_worker_that_loses_its_table() -> ! {
+  let db = fresh("loses_table")
+  let s = queue.on_postgres("{URL}&search_path=loses_table")?
+  let w = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).poll_every(20).start()?
+  db.run("drop table binx_jobs")?
+  time.sleep(200)
+  queue.install(db)?
+  let id = queue.push(s, queue.job("ok", "back"))?
+  let until = time.now_ms() + 10_000
+  var st = "ready"
+  while st != "done" and time.now_ms() < until {
+    time.sleep(20)
+    st = (queue.find(s, id)? ?? panic("gone")).state
+  }
+  assert_eq(st, "done")
+  w.stop()
+  let close = s.close
+  close()
+  db.close()
+}
+
+// ------------------------------------------------------------ shards
+
+/*
+  Jobs on shards: each pushed with its customer's data, on that customer's
+  database, and run by that database's worker.
+*/
+fn shard_url(n: Int) -> String {
+  "postgres://jobs:jobs@127.0.0.1:55433/jobs_shard_{n}?sslmode=disable"
+}
+
+fn test_jobs_on_shards() -> ! {
+  let admin = postgres.connect(URL)
+  for n in [1, 2] {
+    admin.run("drop database if exists jobs_shard_{n} with (force)")
+    admin.run("create database jobs_shard_{n}")
+  }
+  admin.close()
+
+  let db = postgres.shards([shard_url(1), shard_url(2)], 2)?
+  for shard in db.all() {
+    queue.install(shard)?
+    shard.run("create table orders (customer text)")?
+  }
+
+  for i in 0..20 {
+    let c = "customer-{i}"
+    db.on(c).transaction(fn(tx: postgres.Conn) -> ! {
+      tx.exec("insert into orders values ($1)", [c])?
+      queue.push(queue.postgres(tx), queue.job("ok", c))?
+    })?
+  }
+
+  // Each database holds its customers' orders and their jobs, and its
+  // worker runs them.
+  var running: List[queue.Running] = []
+  var stores: List[queue.Store] = []
+  for n in [1, 2] {
+    let s = queue.on_postgres(shard_url(n))?
+    stores.push(s)
+    running.push(queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).poll_every(50).start()?)
+  }
+  var jobs = 0
+  for shard in db.all() {
+    let orders = shard.one("select count(*) as n from orders", [])?.int("n") ?? 0
+    let mine = shard.one("select count(*) as n from binx_jobs", [])?.int("n") ?? 0
+    assert(orders > 0)
+    assert_eq(mine, orders)
+    jobs += mine
+
+    let until = time.now_ms() + 5000
+    var waiting = mine
+    while waiting > 0 and time.now_ms() < until {
+      time.sleep(20)
+      waiting = shard.one("select count(*) as n from binx_jobs where state <> 'done'", [])?.int("n") ?? 0
+    }
+    assert_eq(waiting, 0)
+  }
+  assert_eq(jobs, 20)
+
+  for r in running {
+    r.stop()
+  }
+  for s in stores {
+    let close = s.close
+    close()
+  }
+  db.close()
+}
+
+// ================================================================ installing at once
+
+fn install_one(done: Channel[String]) {
+  let db = postgres.connect("{URL}&search_path=install_race") catch e {
+    done.send(e.message)
+    return
+  }
+  queue.install(db) catch e {
+    done.send(e.message)
+    db.close()
+    return
+  }
+  db.close()
+  done.send("ok")
+}
+
+// Eight programs starting together on an empty database: each makes the
+// tables if they're missing, and none fails because another just did.
+fn test_installs_at_the_same_moment_take_turns() -> ! {
+  for round in 0..3 {
+    let admin = postgres.connect(URL)
+    admin.run("drop schema if exists install_race cascade; create schema install_race")?
+    admin.close()
+
+    let done: Channel[String] = channel()
+    for i in 0..8 {
+      spawn install_one(done)
+    }
+    for i in 0..8 {
+      assert_eq(done.receive() ?? "closed", "ok")
+    }
+  }
+}
+
+// ================================================================ the version mark
+
+fn version_mark(db: postgres.Conn) -> String {
+  let rows = db.query("select coalesce(obj_description('binx_jobs'::regclass, 'pg_class'), '') as v", []) ?? []
+  if rows.len() == 0 {
+    return "none"
+  }
+  rows[0].string("v") ?? "none"
+}
+
+// Installed already: nothing runs, so a transaction holding the table
+// (which an ALTER would wait for) doesn't stop a program from starting.
+fn test_installing_again_takes_no_lock() -> ! {
+  let db = fresh("install_nolock")?
+  assert_eq(version_mark(db), "binx-queue schema 2")
+
+  let holder = postgres.connect("{URL}&search_path=install_nolock")
+  holder.begin()?
+  let _ = holder.query("select count(*) from binx_jobs", [])?
+
+  let other = postgres.connect("{URL}&search_path=install_nolock")
+  other.run("set lock_timeout = '1s'")?
+  queue.install(other)?
+
+  holder.rollback()?
+  holder.close()
+  other.close()
+  db.close()
+}
+
+// An older mark (tables from an earlier version): the schema runs again,
+// adding what's missing, and the mark becomes this version's.
+fn test_an_older_version_installs_again() -> ! {
+  let db = fresh("install_older")?
+  db.run("alter table binx_jobs drop column hold_until; comment on table binx_jobs is 'binx-queue schema 1'")?
+  queue.install(db)?
+  assert_eq(version_mark(db), "binx-queue schema 2")
+  let rows = db.query("select count(*)::text as n from information_schema.columns where table_schema = 'install_older' and table_name = 'binx_jobs' and column_name = 'hold_until'", [])?
+  assert_eq(rows[0].string("n") ?? "", "1")
+  db.close()
+}

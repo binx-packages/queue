@@ -1,0 +1,5 @@
+import queue
+
+fn test_the_memory_store() -> ! {
+  queue.check_store(queue.memory())
+}

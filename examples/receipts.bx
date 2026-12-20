@@ -1,7 +1,11 @@
 /*
-  Orders and their receipts: a job pushed with the order, in one
-  transaction, a schedule, a job that fails once and is tried again, and
-  the dead-job tools.
+  Orders and their receipts, in a shop in Montréal:
+
+    - a job pushed with the order, in one transaction
+    - a chain: charge the card, then send the receipt
+    - a batch of invoices, with a job when they're all done
+    - a courier's API that fails once, tried again
+    - a rate limit, a schedule every weekday at 9:00, and the dead jobs
 
   Run it against a PostgreSQL of your own:
 
@@ -22,19 +26,29 @@ type Order {
 
 // ------------------------------------------------------------ handlers
 
-// Sends the receipt of one order. A payload that isn't an order can never
-// work: `Invalid` cancels the job instead of trying again.
-fn send_receipt(j: queue.Job) -> ! {
+// A payload that isn't an order can never work: `Invalid` cancels the job
+// instead of trying again.
+fn order_of(j: queue.Job) -> Order! {
   let order: Order? = json.decode(j.payload)
-
   match order {
-    some(o) -> print("receipt: order {o.id}, {o.total} $, sent to {o.email}")
-    none -> return Invalid("not an order: {j.payload}")
+    some(o) -> o
+    none -> Invalid("not an order: {j.payload}")
   }
 }
 
-// Fails the first time, as a mail server that's down would: the job is
-// tried again after 16 seconds.
+fn charge(j: queue.Job) -> ! {
+  let o = order_of(j)?
+  print("charged {o.total} $ for order {o.id}")
+}
+
+fn send_receipt(j: queue.Job) -> ! {
+  let o = order_of(j)?
+  print("receipt for order {o.id} sent to {o.email}")
+  queue.result("sent to {o.email}")
+}
+
+// Fails the first time, as a courier's API that's down would: the job is
+// tried again after its backoff.
 fn call_courier(j: queue.Job) -> ! {
   if j.attempt == 1 {
     return Unavailable("the courier's API didn't answer")
@@ -42,7 +56,15 @@ fn call_courier(j: queue.Job) -> ! {
   print("courier called for order {j.payload}, try {j.attempt}")
 }
 
-fn daily_report(j: queue.Job) -> ! {
+fn invoice(j: queue.Job) -> ! {
+  print("invoice {j.payload} made")
+}
+
+fn invoices_done(_j: queue.Job) -> ! {
+  print("every invoice is made")
+}
+
+fn daily_report(_j: queue.Job) -> ! {
   print("report made at {time.now().in_zone(time.zone("America/Montreal")?).iso()}")
 }
 
@@ -50,8 +72,8 @@ fn daily_report(j: queue.Job) -> ! {
 
 fn main() -> ! {
   let url = env.get("DATABASE_URL") ?? "postgres://shop:secret@localhost:5432/shop"
+  let jobs = queue.on_postgres(url)?
   let db = postgres.connect(url)
-  queue.install(db)
 
   db.run("""
     create table if not exists orders (
@@ -63,41 +85,65 @@ fn main() -> ! {
 
   // The order and its jobs are saved together, or not at all.
   let order = Order(1042, "lea@example.com", "54.90")
-  db.transaction(fn(tx) -> ! {
+  db.transaction(fn(tx: postgres.Conn) -> ! {
     tx.exec(
       "insert into orders (id, email, total) values ($1, $2, $3) on conflict do nothing",
       ["{order.id}", order.email, order.total],
-    )
+    )?
+    let in_tx = queue.postgres(tx)
 
-    queue.push(tx, queue.job("send_receipt", json.encode(order))
-      .unique_by("receipt-{order.id}"))
+    // Charge, then the receipt: the receipt waits for the charge.
+    queue.push(in_tx, queue.chain([
+      queue.job("charge", json.encode(order)),
+      queue.job("send_receipt", json.encode(order)),
+    ]).first().unique_by("order-{order.id}"))?
 
-    queue.push(tx, queue.job("call_courier", "{order.id}")
+    queue.push(in_tx, queue.job("call_courier", "{order.id}")
       .on_queue("couriers")
-      .tries(5))
-  })
+      .tries(5)
+      .backoff([1_000, 5_000]))?
+  })?
 
-  // A worker for both queues, and a report every weekday at 9:00.
-  let running = queue.worker(url)
+  // Three invoices, and one job when all three are done.
+  let batch_id = queue.batch([
+    queue.job("invoice", "Laval"),
+    queue.job("invoice", "Québec"),
+    queue.job("invoice", "Gatineau"),
+  ]).named("december invoices").then(queue.job("invoices_done", "")).dispatch(jobs)?
+
+  // One worker for both queues: at most 10 couriers' calls a second, and
+  // a report every weekday at 9:00 in Montréal.
+  let running = queue.worker(jobs)
+    .handle("charge", charge)
     .handle("send_receipt", send_receipt)
     .handle("call_courier", call_courier)
+    .handle("invoice", invoice)
+    .handle("invoices_done", invoices_done)
     .handle("daily_report", daily_report)
     .serve("default", 10)
     .serve("couriers", 2)
-    .every("0 9 * * 1-5", queue.job("daily_report", ""))?
+    .limit("call_courier", 10, 1_000)
+    .every(queue.weekdays_at("09:00"), queue.job("daily_report", ""))?
     .in_zone(time.zone("America/Montreal")?)
-    .start()
+    .start()?
 
   // Long enough for the courier's second try.
-  time.sleep(20_000)
+  time.sleep(3_000)
 
-  for key in queue.counts(db).keys() {
-    print("{key}: {queue.counts(db)[key] ?? 0}")
+  match queue.batch_status(jobs, batch_id)? {
+    some(b) -> print("{b.name}: {b.percent()}% done")
+    none -> print("the batch is gone")
   }
-  for j in queue.dead(db) {
+  let counts = queue.counts(jobs)?
+  for key in counts.keys() {
+    print("{key}: {counts[key] ?? 0}")
+  }
+  for j in queue.dead(jobs, 10)? {
     print("dead: {j.id} {j.kind}: {j.last_error}")
   }
 
-  running.stop()
+  running.stop_gracefully(5_000)
   db.close()
+  let close = jobs.close
+  close()
 }

@@ -1,0 +1,213 @@
+/*
+  The SQLite store: the same checks as every store, two workers on one
+  file, a worker woken at once when a job is pushed in this program, and
+  the tables made once. Each test has its own file in .test-dbs/.
+*/
+
+import fs
+import queue
+import sqlite
+import time
+
+fn file(name: String) -> String {
+  fs.make_dir(".test-dbs") catch ignored {}
+  let path = ".test-dbs/{name}.db"
+  for end in ["", "-wal", "-shm"] {
+    fs.remove("{path}{end}") catch ignored {}
+  }
+  path
+}
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
+}
+
+fn test_the_sqlite_store() -> ! {
+  let s = queue.on_sqlite(file("store"))?
+  queue.check_store(s)?
+  closed(s)
+}
+
+// Records the payload in a table whose key refuses a second copy: a job
+// run twice fails there.
+fn record_once(path: String) -> fn(queue.Job) -> ! {
+  fn(j: queue.Job) -> ! {
+    let db = sqlite.open(path)?
+    db.exec("insert into ran (payload) values (?1)", [j.payload]) catch e {
+      db.close()
+      return e
+    }
+    db.close()
+  }
+}
+
+// Two stores on the same file (as two programs would be), three workers
+// each: every job runs once.
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let path = file("two_workers")
+  let s1 = queue.on_sqlite(path)?
+  let s2 = queue.on_sqlite(path)?
+  let db = sqlite.open(path)?
+  db.run("create table ran (payload text primary key)")?
+  var ids: List[Int] = []
+  for i in 0..60 {
+    ids.push(queue.push(s1, queue.job("once", "job {i}").tries(1))?)
+  }
+  let a = queue.worker(s1).handle("once", record_once(path)).serve("default", 3).poll_every(20).start()?
+  let b = queue.worker(s2).handle("once", record_once(path)).serve("default", 3).poll_every(20).start()?
+
+  let until = time.now_ms() + 20_000
+  var done = 0
+  while done < 60 and time.now_ms() < until {
+    time.sleep(50)
+    done = db.one("select count(*) as n from binx_jobs where state = 'done'", [])?.int("n") ?? 0
+  }
+  assert_eq(done, 60)
+  assert_eq(db.one("select count(*) as n from ran", [])?.int("n") ?? 0, 60)
+  assert_eq(db.one("select count(*) as n from binx_jobs where state = 'dead'", [])?.int("n") ?? 0, 0)
+
+  a.stop()
+  b.stop()
+  closed(s1)
+  closed(s2)
+  db.close()
+}
+
+// A worker of this program hears of a job at once: with a poll every 60
+// seconds, it still runs within moments.
+fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
+  let s = queue.on_sqlite(file("woken"))?
+  let r = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).serve("woken", 1).poll_every(60_000).start()?
+  time.sleep(100)
+  let id = queue.push(s, queue.job("ok", "").on_queue("woken"))?
+  let until = time.now_ms() + 5_000
+  var st = "ready"
+  while st != "done" and time.now_ms() < until {
+    time.sleep(10)
+    st = (queue.find(s, id)? ?? panic("gone")).state
+  }
+  assert_eq(st, "done")
+
+  // Retried after it died: woken again.
+  let dead = queue.push(s, queue.job("missing kind", "").on_queue("woken").tries(1))?
+  r.stop()
+  closed(s)
+  assert_eq(dead > id, true)
+}
+
+// The tables carry their version: made once, then only read.
+fn test_the_tables_are_made_once() -> ! {
+  let path = file("install")
+  let db = sqlite.open(path)?
+  queue.sqlite_install(db)?
+  queue.sqlite_install(db)?
+  assert_eq(db.one("select value from binx_queue_meta where key = 'schema'", [])?.string("value") ?? "", "binx-queue sqlite schema 1")
+
+  // An older version: the schema runs again, keeping the jobs.
+  let s = queue.sqlite(db)
+  let id = queue.push(s, queue.job("kept", "x"))?
+  db.exec("update binx_queue_meta set value = 'older' where key = 'schema'", [])?
+  queue.sqlite_install(db)?
+  assert_eq(db.one("select value from binx_queue_meta where key = 'schema'", [])?.string("value") ?? "", "binx-queue sqlite schema 1")
+  assert_eq((queue.find(s, id)? ?? panic("gone")).kind, "kept")
+  closed(s)
+  db.close()
+}
+
+// Jobs pushed in your own transaction go with your rows, or not at all.
+fn test_jobs_pushed_in_a_transaction() -> ! {
+  let path = file("transaction")
+  let db = sqlite.open(path)?
+  queue.sqlite_install(db)?
+  db.run("create table orders (id integer primary key)")?
+
+  db.transaction(fn(tx: sqlite.Conn) -> ! {
+    tx.exec("insert into orders (id) values (1)", [])?
+    let _ = queue.push(queue.sqlite(tx), queue.job("receipt", "1"))?
+  })?
+  var said = "it should have failed"
+  db.transaction(fn(tx: sqlite.Conn) -> ! {
+    tx.exec("insert into orders (id) values (2)", [])?
+    let _ = queue.push(queue.sqlite(tx), queue.job("receipt", "2"))?
+    Invalid("the card was refused")
+  }) catch e {
+    said = e.message
+  }
+  assert_eq(said, "the card was refused")
+  assert_eq(db.one("select count(*) as n from binx_jobs", [])?.int("n") ?? 0, 1)
+  db.close()
+}
+
+// A file that can't be opened fails at once, saying why.
+fn test_a_sqlite_store_that_cant_open() {
+  match queue.on_sqlite("no-such-folder/jobs.db") {
+    ok(_) -> panic("it opened")
+    err(e) -> assert_eq(e.message.contains("no-such-folder/jobs.db"), true)
+  }
+}
+
+// A file that isn't a database: the store says so, and keeps no
+// connection open.
+fn test_a_file_that_isnt_a_database() -> ! {
+  let path = file("not-a-database")
+  var lines: List[String] = []
+  for i in 0..200 {
+    lines.push("Montreal, {i} orders")
+  }
+  fs.write(path, lines.join("\n"))?
+  match queue.on_sqlite(path) {
+    ok(_) -> panic("it opened")
+    err(e) -> assert_eq(e.message.contains("file is not a database"), true)
+  }
+}
+
+// A database opened read-only: it opens, but the tables can't be made;
+// the store says why and keeps no connection open.
+fn test_a_read_only_database() -> ! {
+  let path = file("read-only")
+  let db = sqlite.open(path)?
+  db.close()
+  match queue.on_sqlite("{path}?mode=ro") {
+    ok(_) -> panic("it installed")
+    err(e) -> assert_eq(e.message.contains("readonly"), true)
+  }
+}
+
+// Jobs claimed in one go come back in the queue's order (priority, then
+// when due, then id), whatever order SQLite returns them in.
+fn test_jobs_claimed_together_come_in_order() -> ! {
+  let s = queue.on_sqlite(file("order"))?
+  let late = queue.push(s, queue.job("ok", "late").on_queue("order").with_priority(5))?
+  let soon = queue.push(s, queue.job("ok", "soon").on_queue("order").with_priority(1))?
+  let middle = queue.push(s, queue.job("ok", "middle").on_queue("order").with_priority(3))?
+  let claim = s.claim
+  let got = claim("order", 3)?
+  assert_eq(got.len(), 3)
+  assert_eq(got[0].id, soon)
+  assert_eq(got[1].id, middle)
+  assert_eq(got[2].id, late)
+
+  // The same priority: the earlier due first.
+  let later = queue.push(s, queue.job("ok", "b").on_queue("due").at(time.now().add_seconds(-1)))?
+  let earlier = queue.push(s, queue.job("ok", "a").on_queue("due").at(time.now().add_seconds(-5)))?
+  let due = claim("due", 2)?
+  assert_eq(due[0].id, earlier)
+  assert_eq(due[1].id, later)
+  closed(s)
+}
+
+// Several watchers: one stopping leaves the others woken; closing the
+// store ends every watch.
+fn test_watchers_stop_alone_and_with_the_store() -> ! {
+  let s = queue.on_sqlite(file("watchers"))?
+  let wake = s.wake
+  let first = wake(["shared"])? ?? panic("no wake")
+  let second = wake(["shared"])? ?? panic("no wake")
+  let stop_first = first.stop
+  stop_first()
+  queue.push(s, queue.job("ok", "").on_queue("shared"))?
+  assert_eq(second.ch.receive_within(5_000) ?? "nothing", "shared")
+  closed(s)
+  assert_eq(second.ch.receive_within(5_000) ?? "closed", "closed")
+}

@@ -1,75 +1,37 @@
 /*
-  queue: durable jobs in the background, on PostgreSQL.
+  queue: durable jobs in the background.
 
     import queue
 
-    queue.install(db)?                                  // once: the table
+    let store = queue.on_postgres(url)?                 // or queue.memory(), or a backend package
 
-    let receipt = queue.job("send_receipt", json.encode(order))
-      .unique_by("receipt-{order.id}")
-    queue.push(db, receipt)?
+    queue.push(store, queue.job("send_receipt", json.encode(order)).unique_by("receipt-{order.id}"))?
 
-    queue.worker(url)
+    queue.worker(store)
       .handle("send_receipt", send_receipt)             // fn(queue.Job) -> !
       .run()?
 
-  A job is a row, so it survives a restart, a deploy and a crash. Pushed
-  inside a transaction, it exists only if the transaction commits: the
-  order and its receipt are saved together or not at all. Workers are
-  BinX processes that take jobs with `FOR UPDATE SKIP LOCKED` (so two
-  never take the same one) and wake on `LISTEN/NOTIFY` the moment one is
-  pushed. A job that fails is tried again later, waiting longer each
-  time; one that keeps failing is set aside as dead, never lost. As
-  Elixir's Oban, Go's River and Laravel's queues do.
+  A job is kept by a store until it's done: a PostgreSQL table (built in,
+  and the default: a job pushed in a transaction exists only if it
+  commits), memory (built in, for tests and scripts), or a backend
+  package that gives a `Store`. The job code is the same whatever the
+  store: switching is one line.
+
+  Workers are BinX processes. A job that fails is tried again later,
+  waiting longer each time; one that keeps failing is set aside as dead,
+  never lost. Chains, batches, workflows, limits, middleware, schedules,
+  fakes for tests and a dashboard come with it: what Elixir's Oban, Go's
+  River and Asynq, Rust's apalis and Laravel's queues do.
 */
 
+import base64
 import crypto
+import http
+import json
 import postgres
 import process
+import sqlite
 import time
-
-// ================================================================ the table
-
-// The table and its indexes: run once, or put it in a migration
-// (`queue.schema()` gives the SQL). Safe to run again.
-fn install(db: postgres.Conn) -> ! {
-  db.run(schema())?
-}
-
-// The SQL that creates the table, for a migration tool.
-fn schema() -> String {
-  """
-  create table if not exists binx_jobs (
-    id            bigserial primary key,
-    queue         text not null default 'default',
-    kind          text not null,
-    payload       text not null default '',
-    state         text not null default 'ready'
-                  check (state in ('ready', 'running', 'done', 'dead', 'cancelled')),
-    priority      integer not null default 0,
-    attempt       integer not null default 0,
-    max_attempts  integer not null default 20,
-    timeout_ms    bigint not null default 900000,
-    run_at        timestamptz not null default now(),
-    unique_key    text,
-    last_error    text,
-    trace         text not null default '',
-    inserted_at   timestamptz not null default now(),
-    started_at    timestamptz,
-    finished_at   timestamptz
-  );
-
-  create index if not exists binx_jobs_ready
-    on binx_jobs (queue, priority, run_at, id) where state = 'ready';
-
-  create unique index if not exists binx_jobs_unique
-    on binx_jobs (unique_key)
-    where unique_key is not null and state in ('ready', 'running', 'done');
-
-  create index if not exists binx_jobs_running
-    on binx_jobs (started_at) where state = 'running';
-  """
-}
 
 // ================================================================ jobs
 
@@ -91,6 +53,24 @@ type Job {
   at_ms: Int             // or at this moment (Unix ms); 0 for none
   unique_key: String?
   trace: String          // the trace of the request that pushed it
+
+  // Unique jobs: kept unique for this long (0: until done, and a day
+  // after), or only until they start.
+  unique_for_ms: Int
+  unique_until_start: Bool
+
+  // Trying again: waits in ms (the last one repeats; empty: the default
+  // curve), a moment after which it isn't tried again (Unix ms, 0: none),
+  // and how many real errors it may have (0: any number, up to its tries).
+  backoff_ms: List[Int]
+  retry_until_ms: Int
+  max_exceptions: Int
+  exceptions: Int
+  fail_on_timeout: Bool
+
+  // What the queue itself remembers with the job: its chain, its batch,
+  // its workflow, its group, its sequence. Kept by every store.
+  meta: Map[String, String]
 
   // In another queue than "default" (workers choose the queues they serve).
   fn on_queue(self, name: String) -> Job {
@@ -121,6 +101,21 @@ type Job {
     j
   }
 
+  // Unique for `ms` from when it's pushed, whatever happens to it.
+  fn unique_for(self, key: String, ms: Int) -> Job {
+    var j = self.unique_by(key)
+    j.unique_for_ms = ms
+    j
+  }
+
+  // Unique only while it waits: once it starts, the same job can be pushed
+  // again (Laravel's ShouldBeUniqueUntilProcessing).
+  fn unique_until_started(self, key: String) -> Job {
+    var j = self.unique_by(key)
+    j.unique_until_start = true
+    j
+  }
+
   // 0 runs first (the default), then 1, 2, ...
   fn with_priority(self, n: Int) -> Job {
     var j = self
@@ -142,53 +137,93 @@ type Job {
     j.timeout_ms = ms
     j
   }
+
+  // Waits between tries, in ms: `[10_000, 60_000, 300_000]` waits 10 s,
+  // then a minute, then 5 minutes for every later try.
+  fn backoff(self, ms: List[Int]) -> Job {
+    var j = self
+    j.backoff_ms = ms
+    j
+  }
+
+  // Tried again as long as it's before this moment, however many tries
+  // that takes.
+  fn retry_until(self, when: time.Time) -> Job {
+    var j = self
+    j.retry_until_ms = when.unix_ms()
+    j.max_attempts = 1_000_000
+    j
+  }
+
+  // Dead after `n` real errors, however many times it was released.
+  fn max_errors(self, n: Int) -> Job {
+    var j = self
+    j.max_exceptions = n
+    j
+  }
+
+  // Dead at once when it takes too long, instead of tried again.
+  fn fail_when_too_long(self) -> Job {
+    var j = self
+    j.fail_on_timeout = true
+    j
+  }
+
+  // While a job of `key` runs, others of `key` wait (Laravel's
+  // WithoutOverlapping): two imports of one file never run together.
+  fn without_overlapping(self, key: String) -> Job {
+    var j = self
+    j.meta["overlap"] = key
+    j
+  }
+
+  // Only one job of `key` runs at a time, in the order they were pushed
+  // (a customer's orders, an account's ledger).
+  fn in_sequence(self, key: String) -> Job {
+    var j = self
+    j.meta["sequence"] = key
+    j
+  }
+
+  /*
+    Collected with the others of `key`, and run as one: `wait_ms` after
+    the first arrives, or as soon as there are `max`. The handler gets a
+    JSON list of their payloads (100 "notify" jobs become one digest).
+  */
+  fn grouped(self, key: String, wait_ms: Int, max: Int) -> Job {
+    var j = self
+    j.meta["group"] = key
+    j.meta["group_wait"] = "{wait_ms}"
+    j.meta["group_max"] = "{max}"
+    j
+  }
 }
 
 // A job to push: `kind` is what a worker's handler is named for.
 fn job(kind: String, payload: String) -> Job {
-  Job(0, kind, payload, "default", 0, 0, 20, 900_000, 0, 0, none, current_trace())
+  Job(0, kind, payload, "default", 0, 0, 20, 900_000, 0, 0, none, current_trace(),
+    0, false, [], 0, 0, 0, false, {})
 }
 
-/*
-  Adds the job; gives its id. Pass a transaction's connection to push it
-  with the data it's about: it exists only if the transaction commits.
-  With a unique key already taken, nothing is added and the id is the
-  existing job's.
-*/
-fn push(db: postgres.Conn, j: Job) -> Int! {
-  check(j)?
+// A job as text (JSON), for stores that keep jobs as messages.
+fn encode(j: Job) -> String {
+  json.encode(j)
+}
 
-  let rows = db.query(
-    """
-    insert into binx_jobs
-      (queue, kind, payload, priority, max_attempts, timeout_ms, run_at, unique_key, trace)
-    values
-      ($1, $2, $3, $4::int, $5::int, $6::bigint,
-       case when $7::bigint > 0 then to_timestamp($7::bigint / 1000.0)
-            else now() + $8::bigint * interval '1 millisecond' end,
-       $9, $10)
-    on conflict (unique_key)
-      where unique_key is not null and state in ('ready', 'running', 'done')
-      do nothing
-    returning id
-    """,
-    [j.queue, j.kind, j.payload, "{j.priority}", "{j.max_attempts}", "{j.timeout_ms}",
-    "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace],
-  )?
-
-  if rows.len() == 0 {
-    // The key is taken: the job that has it.
-    let key = j.unique_key ?? ""
-    let same = db.one(
-      "select id from binx_jobs where unique_key = $1 and state in ('ready', 'running', 'done')",
-      [key],
-    )?
-    return same.int("id") ?? 0
+// A job from `encode`'s text.
+fn decode(text: String) -> Job! {
+  let j: Job? = json.decode(text)
+  match j {
+    some(found) -> found
+    none -> Invalid("queue: not a job: {short(text)}")
   }
+}
 
-  // Wakes the workers of that queue (at commit, inside a transaction).
-  db.exec("select pg_notify('binx_jobs', $1)", [j.queue])?
-  rows[0].int("id") ?? 0
+private fn short(text: String) -> String {
+  if text.len() <= 80 {
+    return text
+  }
+  text.slice(0, 80) + "..."
 }
 
 // A job that can't be pushed as it is.
@@ -208,6 +243,14 @@ private fn check(j: Job) -> ! {
   if j.delay_ms < 0 {
     return Invalid("queue: a delay can't be negative, got {j.delay_ms} ms")
   }
+  if j.unique_for_ms < 0 {
+    return Invalid("queue: a uniqueness time can't be negative, got {j.unique_for_ms} ms")
+  }
+  for ms in j.backoff_ms {
+    if ms < 0 {
+      return Invalid("queue: a backoff can't be negative, got {ms} ms")
+    }
+  }
 }
 
 // The trace this process belongs to (from the observe package's process
@@ -221,70 +264,2670 @@ private fn current_trace() -> String {
   "{trace}/{span}/{process.get("observe.sampled") ?? "1"}"
 }
 
-// ================================================================ dead jobs
+// When a job pushed at `now` (Unix ms) first runs.
+fn first_run(j: Job, now: Int) -> Int {
+  if j.at_ms > 0 {
+    return j.at_ms
+  }
+  now + j.delay_ms
+}
 
-// A job set aside after its last try, or cancelled, as the table has it.
+// ================================================================ stores
+
+/*
+  Where jobs are kept. A store is a value made of functions, so a backend
+  package only has to give these:
+
+    push      adds jobs, giving their ids (a unique key already taken
+              gives the existing job's id, or 0 if the store can't tell)
+    claim     takes up to n ready jobs of a queue that are due, marks
+              them running and counts the attempt
+    finish    records how an attempt ended (only for a running job)
+    touch     records a running job's progress
+    find      one job, in any state
+    list      jobs in a state ("" for all), of a queue ("" for all),
+              oldest first, at most n
+    change    "retry" (a dead or cancelled job, from its first try),
+              "cancel" (a job that waits) or "delete" (one that isn't
+              running): whether it applied
+    clear     removes the jobs of a queue ("" for all) in a state ("" for
+              every state but running), giving how many
+    counts    how many jobs per queue and state ("emails/ready" -> 3)
+    rescue    running jobs whose worker stopped answering (past their time
+              limit and `grace` ms more): back to ready, or dead after
+              their last try
+    prune     done and cancelled jobs older than ms
+    wake      a channel that gets a queue's name when a job is pushed to
+              one of these queues, or none: workers then look on a timer
+    coord     locks and counters (see Coord), if the store can keep them
+    close     lets go of the store's connections
+
+  Each backend's tests run the same checks (`queue.check_store(s)`), so
+  every store behaves the same.
+*/
+type Store {
+  name: String
+  push: fn(List[Job]) -> List[Int]!
+  claim: fn(String, Int) -> List[Job]!
+  finish: fn(Job, Finish) -> !
+  touch: fn(Int, String) -> !
+  find: fn(Int) -> Stored?!
+  list: fn(String, String, Int) -> List[Stored]!
+  change: fn(Int, String) -> Bool!
+  clear: fn(String, String) -> Int!
+  counts: fn() -> Map[String, Int]!
+  rescue: fn(Int) -> Int!
+  prune: fn(Int) -> Int!
+  wake: fn(List[String]) -> Wake?!
+  coord: Coord?
+  close: fn()
+
+  // The same store, keeping locks and counters in `c` (a Redis, a
+  // database), for the features that need them on a store that can't.
+  fn with_coord(self, c: Coord) -> Store {
+    var s = self
+    s.coord = c
+    s
+  }
+
+  /*
+    The same store, with what jobs carry encrypted (AES-256-GCM) with
+    `key` (32 bytes) before it's stored, and opened when it's read back:
+    payloads, the jobs a chain will push next, payloads gathered for a
+    group, and the results jobs save. Queue names, kinds, unique keys and
+    errors stay readable, for the dashboard and for finding jobs.
+
+    Call it last: `queue.on_postgres(url)?.with_coord(redis_coord).encrypted(key)?`.
+    Jobs pushed before encryption was turned on still open; a payload
+    sealed with another key, or changed, fails with Invalid.
+  */
+  fn encrypted(self, key: Bytes) -> Store! {
+    if key.len() != 32 {
+      return Invalid("queue: an encryption key is 32 bytes, got {key.len()}")
+    }
+    var s = self
+    let push = self.push
+    let claim = self.claim
+    let finish = self.finish
+    let find = self.find
+    let list = self.list
+
+    s.push = fn(jobs: List[Job]) -> List[Int]! {
+      var sealed: List[Job] = []
+      for j in jobs {
+        sealed.push(seal_job(key, j))
+      }
+      push(sealed)
+    }
+
+    s.claim = fn(name: String, n: Int) -> List[Job]! {
+      var opened: List[Job] = []
+      for j in claim(name, n)? {
+        opened.push(unseal_job(key, j)?)
+      }
+      opened
+    }
+
+    s.finish = fn(j: Job, f: Finish) -> ! {
+      var x = f
+      if f.result != "" {
+        x.result = seal(key, f.result)
+      }
+      finish(seal_job(key, j), x)
+    }
+
+    s.find = fn(id: Int) -> Stored?! {
+      match find(id)? {
+        none -> none
+        some(st) -> unseal_stored(key, st)?
+      }
+    }
+
+    s.list = fn(state: String, name: String, n: Int) -> List[Stored]! {
+      var opened: List[Stored] = []
+      for st in list(state, name, n)? {
+        opened.push(unseal_stored(key, st)?)
+      }
+      opened
+    }
+
+    match self.coord {
+      none -> {}
+      some(c) -> {
+        var sc = c
+        let append = c.append
+        let shift = c.shift
+        let take = c.take
+        sc.append = fn(k: String, value: String, ms: Int) -> Int! {
+          append(k, seal(key, value), ms)
+        }
+        sc.shift = fn(k: String) -> String?! {
+          match shift(k)? {
+            none -> none
+            some(v) -> unseal(key, v)?
+          }
+        }
+        sc.take = fn(k: String) -> List[String]! {
+          var out: List[String] = []
+          for v in take(k)? {
+            out.push(unseal(key, v)?)
+          }
+          out
+        }
+        s.coord = sc
+      }
+    }
+    s
+  }
+}
+
+// Names of queues that got a job, from a store that can tell; `stop`
+// ends the watching (the worker calls it when it stops).
+type Wake {
+  ch: Channel[String]
+  stop: fn()
+}
+
+/*
+  How an attempt ended, for the store to record:
+
+    state        "done", "ready" (tried again later), "dead" or "cancelled"
+    error        the failure's message ("" when done)
+    retry_in_ms  when "ready": how long to wait
+    counted      false when the attempt shouldn't count (snoozed, held by
+                 a limit or a sequence): the store takes it back
+    errors       the job's real errors so far (for max_errors)
+    result       what the handler left with queue.result(...)
+*/
+type Finish {
+  state: String
+  error: String
+  retry_in_ms: Int
+  counted: Bool
+  errors: Int
+  result: String
+}
+
+// A job as a store keeps it.
 type Stored {
   id: Int
   queue: String
   kind: String
   payload: String
-  state: String
+  state: String          // ready, running, done, dead, cancelled
   attempt: Int
+  max_attempts: Int
   last_error: String
+  result: String
+  progress: String
+  run_at_ms: Int
+  meta: Map[String, String]
 }
 
-// The dead jobs, oldest first: each tried `max_attempts` times.
-fn dead(db: postgres.Conn) -> List[Stored]! {
+/*
+  Locks, counters, values and lists with a time to live, shared by every
+  worker: what limits, batches, sequences, groups, pauses and
+  `on_one_server` need. Stores that are databases or Redis keep them;
+  give one to the others with `store.with_coord(...)`.
+
+    lock      takes `key` for ms if nobody has it: whether it did
+    unlock    lets it go
+    add       adds to a counter (made at 0, kept ms), gives its new value
+    get, set  a value (set keeps it ms, or always with 0)
+    forget    removes a key of any kind
+    append    adds to the end of a list (kept ms), gives its length
+    shift     takes the first item of a list
+    take      takes the whole list
+*/
+type Coord {
+  lock: fn(String, Int) -> Bool!
+  unlock: fn(String) -> !
+  add: fn(String, Int, Int) -> Int!
+  get: fn(String) -> String?!
+  set: fn(String, String, Int) -> !
+  forget: fn(String) -> !
+  append: fn(String, String, Int) -> Int!
+  shift: fn(String) -> String?!
+  take: fn(String) -> List[String]!
+}
+
+private fn need_coord(s: Store, what: String) -> Coord! {
+  match s.coord {
+    some(c) -> c
+    none -> Invalid("queue: {what} needs locks and counters, which the {s.name} store can't keep: give it some with store.with_coord(...)")
+  }
+}
+
+// ---------------------------------------------------------------- encryption
+
+private fn seal(key: Bytes, text: String) -> String {
+  let nonce = crypto.random_bytes(12)
+  let sealed = crypto.aes256_gcm_seal(key, nonce, text.to_bytes(), "binx-queue".to_bytes())
+  "enc1:" + base64.encode(nonce + sealed)
+}
+
+// A job with its payload and its chain sealed.
+private fn seal_job(key: Bytes, j: Job) -> Job {
+  var x = j
+  x.payload = seal(key, j.payload)
+  match j.meta["chain"] {
+    some(c) -> x.meta["chain"] = seal(key, c)
+    none -> {}
+  }
+  x
+}
+
+private fn unseal_job(key: Bytes, j: Job) -> Job! {
+  var x = j
+  x.payload = unseal(key, j.payload)?
+  match j.meta["chain"] {
+    some(c) -> x.meta["chain"] = unseal(key, c)?
+    none -> {}
+  }
+  x
+}
+
+private fn unseal_stored(key: Bytes, st: Stored) -> Stored! {
+  var x = st
+  x.payload = unseal(key, st.payload)?
+  x.result = unseal(key, st.result)?
+  match st.meta["chain"] {
+    some(c) -> x.meta["chain"] = unseal(key, c)?
+    none -> {}
+  }
+  x
+}
+
+private fn unseal(key: Bytes, text: String) -> String! {
+  if not text.starts_with("enc1:") {
+    // Pushed before encryption was turned on.
+    return text
+  }
+  let raw = base64.decode(text.slice(5, text.len())) ?? "".to_bytes()
+  if raw.len() < 28 {
+    return Invalid("queue: an encrypted payload that's too short")
+  }
+  match crypto.aes256_gcm_open(key, raw.slice(0, 12), raw.slice(12, raw.len()), "binx-queue".to_bytes()) {
+    some(b) -> b.to_string() ?? ""
+    none -> Invalid("queue: a payload that doesn't open with this key (another key, or changed)")
+  }
+}
+
+// ================================================================ the memory store
+
+/*
+  Jobs kept in this program's memory, by a process of their own: for tests
+  and scripts. Nothing survives a restart. Every process of the program
+  shares it, and it keeps locks and counters too.
+
+    let store = queue.memory()
+*/
+fn memory() -> Store {
+  let box: Channel[fn(Mem) -> Mem] = channel()
+  spawn keep_memory(box)
+
+  let c = Coord(
+    fn(key: String, ms: Int) -> Bool! { ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.lock(key, ms, r) }) },
+    fn(key: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.forget(key) }) },
+    fn(key: String, by: Int, ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.add(key, by, ms, r) }) },
+    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[String?]) -> Mem { m.get(key, r) }) },
+    fn(key: String, value: String, ms: Int) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.set(key, value, ms) }) },
+    fn(key: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.forget(key) }) },
+    fn(key: String, value: String, ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.append(key, value, ms, r) }) },
+    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[String?]) -> Mem { m.shift(key, r) }) },
+    fn(key: String) -> List[String]! { ask_texts(box, fn(m: Mem, r: Channel[List[String]]) -> Mem { m.take(key, r) }) },
+  )
+
+  Store(
+    "memory",
+    fn(jobs: List[Job]) -> List[Int]! { ask_ints(box, fn(m: Mem, r: Channel[List[Int]]) -> Mem { m.push(jobs, r) }) },
+    fn(name: String, n: Int) -> List[Job]! { ask_jobs(box, fn(m: Mem, r: Channel[List[Job]]) -> Mem { m.claim(name, n, r) }) },
+    fn(j: Job, f: Finish) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.finish(j, f) }) },
+    fn(id: Int, progress: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.touch(id, progress) }) },
+    fn(id: Int) -> Stored?! { ask_found(box, fn(m: Mem, r: Channel[Stored?]) -> Mem { m.find(id, r) }) },
+    fn(state: String, name: String, n: Int) -> List[Stored]! { ask_stored(box, fn(m: Mem, r: Channel[List[Stored]]) -> Mem { m.list(state, name, n, r) }) },
+    fn(id: Int, what: String) -> Bool! {
+    if not listed(["retry", "cancel", "delete"], what) {
+      return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+    }
+    ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.change(id, what, r) })
+  },
+    fn(name: String, state: String) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.clear(name, state, r) }) },
+    fn() -> Map[String, Int]! { ask_counts(box, fn(m: Mem, r: Channel[Map[String, Int]]) -> Mem { m.counts(r) }) },
+    fn(grace: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.rescue(grace, r) }) },
+    fn(ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.prune(ms, r) }) },
+    fn(names: List[String]) -> Wake?! {
+    let ch: Channel[String] = channel()
+    let id = ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.watch(names, ch, r) })?
+    Wake(ch, fn() { mem_do(box, fn(m: Mem) -> Mem { m.unwatch(id) }) catch _ {} })
+  },
+    c,
+    fn() {},
+  )
+}
+
+// The memory store's process: it alone holds the jobs, and runs each
+// request on them in turn.
+private fn keep_memory(box: Channel[fn(Mem) -> Mem]) {
+  var m = Mem(1, {}, [], {}, {})
+  for f in box {
+    m = f(m)
+  }
+}
+
+private fn mem_do(box: Channel[fn(Mem) -> Mem], f: fn(Mem) -> Mem) -> ! {
+  box.send(f)
+}
+
+private fn ask_bool(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Bool]) -> Mem) -> Bool! {
+  let r: Channel[Bool] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? false
+}
+
+private fn ask_int(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Int]) -> Mem) -> Int! {
+  let r: Channel[Int] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? 0
+}
+
+private fn ask_text(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[String?]) -> Mem) -> String?! {
+  let r: Channel[String?] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  match r.receive() {
+    some(v) -> v
+    none -> none
+  }
+}
+
+private fn ask_texts(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[String]]) -> Mem) -> List[String]! {
+  let r: Channel[List[String]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_ints(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Int]]) -> Mem) -> List[Int]! {
+  let r: Channel[List[Int]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_jobs(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Job]]) -> Mem) -> List[Job]! {
+  let r: Channel[List[Job]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_found(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Stored?]) -> Mem) -> Stored?! {
+  let r: Channel[Stored?] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  match r.receive() {
+    some(v) -> v
+    none -> none
+  }
+}
+
+private fn ask_stored(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Stored]]) -> Mem) -> List[Stored]! {
+  let r: Channel[List[Stored]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_counts(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Map[String, Int]]) -> Mem) -> Map[String, Int]! {
+  let r: Channel[Map[String, Int]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? {}
+}
+
+// A job in memory, with what the store knows about it.
+type Rec {
+  job: Job
+  state: String
+  run_at: Int
+  inserted: Int
+  started: Int
+  finished: Int
+  last_error: String
+  result: String
+  progress: String
+
+  fn stored(self) -> Stored {
+    Stored(self.job.id, self.job.queue, self.job.kind, self.job.payload, self.state, self.job.attempt,
+      self.job.max_attempts, self.last_error, self.result, self.progress, self.run_at, self.job.meta)
+  }
+}
+
+// A value or a list with the moment it expires (Unix ms, 0 for never).
+type Kept {
+  value: String
+  items: List[String]
+  expires: Int
+}
+
+type Waker {
+  id: Int
+  names: List[String]
+  ch: Channel[String]
+}
+
+// Everything the memory store holds.
+type Mem {
+  next_id: Int
+  jobs: Map[Int, Rec]
+  wakers: List[Waker]
+  kv: Map[String, Kept]
+  ids_by_key: Map[String, Int]
+
+  // ------------------------------------------------ jobs
+
+  fn push(self, jobs: List[Job], r: Channel[List[Int]]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var ids: List[Int] = []
+    for j in jobs {
+      match m.taken(j, now) {
+        some(id) -> {
+          ids.push(id)
+          continue
+        }
+        none -> {}
+      }
+      var x = j
+      x.id = m.next_id
+      x.attempt = 0
+      m.next_id += 1
+      m.jobs[x.id] = Rec(x, "ready", first_run(j, now), now, 0, 0, "", "", "")
+      match j.unique_key {
+        some(k) -> m.ids_by_key[k] = x.id
+        none -> {}
+      }
+      ids.push(x.id)
+      for w in m.wakers {
+        if listed(w.names, x.queue) {
+          w.ch.send(x.queue)
+        }
+      }
+    }
+    r.send(ids)
+    m
+  }
+
+  // The job holding `j`'s unique key, if one does.
+  private fn taken(self, j: Job, now: Int) -> Int? {
+    let key = j.unique_key ?? ""
+    if key == "" {
+      return none
+    }
+    let id = self.ids_by_key[key] ?? 0
+    match self.jobs[id] {
+      none -> none
+      some(rec) -> {
+        if rec.job.unique_for_ms > 0 {
+          if now < rec.inserted + rec.job.unique_for_ms {
+            return id
+          }
+          return none
+        }
+        if rec.job.unique_until_start {
+          if rec.state == "ready" {
+            return id
+          }
+          return none
+        }
+        if rec.state == "dead" or rec.state == "cancelled" {
+          return none
+        }
+        id
+      }
+    }
+  }
+
+  fn claim(self, name: String, n: Int, r: Channel[List[Job]]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var due: List[Rec] = []
+    for rec in m.jobs.values() {
+      if rec.state == "ready" and rec.job.queue == name and rec.run_at <= now {
+        due.push(rec)
+      }
+    }
+    due = sort_recs(due, before)
+    var out: List[Job] = []
+    for rec in due {
+      if out.len() >= n {
+        break
+      }
+      var x = rec
+      x.state = "running"
+      x.started = now
+      x.job.attempt += 1
+      m.jobs[x.job.id] = x
+      out.push(x.job)
+    }
+    r.send(out)
+    m
+  }
+
+  fn finish(self, j: Job, f: Finish) -> Mem {
+    var m = self
+    match m.jobs[j.id] {
+      none -> {}
+      some(rec) -> {
+        if rec.state != "running" {
+          return m
+        }
+        var x = rec
+        let now = time.now().unix_ms()
+        x.state = f.state
+        x.last_error = f.error
+        x.result = f.result
+        x.job.exceptions = f.errors
+        x.job.meta = j.meta
+        if not f.counted {
+          x.job.attempt -= 1
+        }
+        if f.state == "ready" {
+          x.run_at = now + f.retry_in_ms
+        } else {
+          x.finished = now
+        }
+        m.jobs[j.id] = x
+      }
+    }
+    m
+  }
+
+  fn touch(self, id: Int, progress: String) -> Mem {
+    var m = self
+    match m.jobs[id] {
+      some(rec) -> {
+        var x = rec
+        x.progress = progress
+        m.jobs[id] = x
+      }
+      none -> {}
+    }
+    m
+  }
+
+  fn find(self, id: Int, r: Channel[Stored?]) -> Mem {
+    match self.jobs[id] {
+      some(rec) -> r.send(rec.stored())
+      none -> r.send(none)
+    }
+    self
+  }
+
+  fn list(self, state: String, name: String, n: Int, r: Channel[List[Stored]]) -> Mem {
+    var picked: List[Rec] = []
+    for rec in self.jobs.values() {
+      if (state == "" or rec.state == state) and (name == "" or rec.job.queue == name) {
+        picked.push(rec)
+      }
+    }
+    var out: List[Stored] = []
+    for rec in sort_recs(picked, lower_id) {
+      if out.len() >= n {
+        break
+      }
+      out.push(rec.stored())
+    }
+    r.send(out)
+    self
+  }
+
+  fn change(self, id: Int, what: String, r: Channel[Bool]) -> Mem {
+    var m = self
+    match m.jobs[id] {
+      none -> r.send(false)
+      some(rec) -> {
+        var x = rec
+        if what == "retry" and (rec.state == "dead" or rec.state == "cancelled") {
+          x.state = "ready"
+          x.job.attempt = 0
+          x.run_at = time.now().unix_ms()
+          x.finished = 0
+          m.jobs[id] = x
+          for w in m.wakers {
+            if listed(w.names, x.job.queue) {
+              w.ch.send(x.job.queue)
+            }
+          }
+          r.send(true)
+        } else if what == "cancel" and rec.state == "ready" {
+          x.state = "cancelled"
+          x.finished = time.now().unix_ms()
+          m.jobs[id] = x
+          r.send(true)
+        } else if what == "delete" and rec.state != "running" {
+          m.jobs.remove(id)
+          r.send(true)
+        } else {
+          r.send(false)
+        }
+      }
+    }
+    m
+  }
+
+  fn clear(self, name: String, state: String, r: Channel[Int]) -> Mem {
+    var m = self
+    var gone = 0
+    for id in m.jobs.keys() {
+      let rec = m.jobs[id] ?? panic("queue: unreachable")
+      let state_ok = if state == "" { rec.state != "running" } else { rec.state == state }
+      if state_ok and (name == "" or rec.job.queue == name) {
+        m.jobs.remove(id)
+        gone += 1
+      }
+    }
+    r.send(gone)
+    m
+  }
+
+  fn counts(self, r: Channel[Map[String, Int]]) -> Mem {
+    var out: Map[String, Int] = {}
+    for rec in self.jobs.values() {
+      let key = "{rec.job.queue}/{rec.state}"
+      out[key] = (out[key] ?? 0) + 1
+    }
+    r.send(out)
+    self
+  }
+
+  fn rescue(self, grace: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var n = 0
+    for id in m.jobs.keys() {
+      let rec = m.jobs[id] ?? panic("queue: unreachable")
+      if rec.state == "running" and rec.started < now - rec.job.timeout_ms - grace {
+        var x = rec
+        x.last_error = "its worker stopped while running it"
+        if x.job.attempt >= x.job.max_attempts {
+          x.state = "dead"
+          x.finished = now
+        } else {
+          x.state = "ready"
+          x.run_at = now
+        }
+        m.jobs[id] = x
+        n += 1
+      }
+    }
+    r.send(n)
+    m
+  }
+
+  fn prune(self, ms: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var n = 0
+    for id in m.jobs.keys() {
+      let rec = m.jobs[id] ?? panic("queue: unreachable")
+      if (rec.state == "done" or rec.state == "cancelled") and rec.finished < now - ms {
+        m.jobs.remove(id)
+        n += 1
+      }
+    }
+    r.send(n)
+    m
+  }
+
+  fn watch(self, names: List[String], ch: Channel[String], r: Channel[Int]) -> Mem {
+    var m = self
+    m.next_id += 1
+    m.wakers.push(Waker(m.next_id, names, ch))
+    r.send(m.next_id)
+    m
+  }
+
+  fn unwatch(self, id: Int) -> Mem {
+    var m = self
+    var kept: List[Waker] = []
+    for w in m.wakers {
+      if w.id == id {
+        w.ch.close()
+      } else {
+        kept.push(w)
+      }
+    }
+    m.wakers = kept
+    m
+  }
+
+  // ------------------------------------------------ locks and counters
+
+  // The key's entry, if it hasn't expired.
+  private fn live(self, key: String) -> Kept? {
+    match self.kv[key] {
+      none -> none
+      some(k) -> {
+        if k.expires > 0 and k.expires <= time.now().unix_ms() {
+          return none
+        }
+        k
+      }
+    }
+  }
+
+  fn lock(self, key: String, ms: Int, r: Channel[Bool]) -> Mem {
+    var m = self
+    match m.live(key) {
+      some(_) -> r.send(false)
+      none -> {
+        m.kv[key] = Kept("locked", [], expiry(ms))
+        r.send(true)
+      }
+    }
+    m
+  }
+
+  fn add(self, key: String, by: Int, ms: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    var kept = m.live(key) ?? Kept("0", [], expiry(ms))
+    let n = (kept.value.to_int() ?? 0) + by
+    kept.value = "{n}"
+    m.kv[key] = kept
+    r.send(n)
+    m
+  }
+
+  fn get(self, key: String, r: Channel[String?]) -> Mem {
+    match self.live(key) {
+      some(k) -> r.send(k.value)
+      none -> r.send(none)
+    }
+    self
+  }
+
+  fn set(self, key: String, value: String, ms: Int) -> Mem {
+    var m = self
+    m.kv[key] = Kept(value, [], expiry(ms))
+    m
+  }
+
+  fn forget(self, key: String) -> Mem {
+    var m = self
+    m.kv.remove(key)
+    m
+  }
+
+  fn append(self, key: String, value: String, ms: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    var kept = m.live(key) ?? Kept("", [], expiry(ms))
+    kept.items.push(value)
+    m.kv[key] = kept
+    r.send(kept.items.len())
+    m
+  }
+
+  fn shift(self, key: String, r: Channel[String?]) -> Mem {
+    var m = self
+    match m.live(key) {
+      none -> r.send(none)
+      some(k) -> {
+        if k.items.len() == 0 {
+          r.send(none)
+          return m
+        }
+        var x = k
+        r.send(k.items[0])
+        x.items = rest_of(k.items)
+        m.kv[key] = x
+      }
+    }
+    m
+  }
+
+  fn take(self, key: String, r: Channel[List[String]]) -> Mem {
+    var m = self
+    match m.live(key) {
+      none -> r.send([])
+      some(k) -> {
+        r.send(k.items)
+        m.kv.remove(key)
+      }
+    }
+    m
+  }
+}
+
+private fn expiry(ms: Int) -> Int {
+  if ms > 0 {
+    return time.now().unix_ms() + ms
+  }
+  0
+}
+
+private fn rest_of(items: List[String]) -> List[String] {
+  var out: List[String] = []
+  for i in 1..items.len() {
+    out.push(items[i])
+  }
+  out
+}
+
+// Records in order: an insertion sort.
+private fn sort_recs(recs: List[Rec], first: fn(Rec, Rec) -> Bool) -> List[Rec] {
+  var out = recs
+  for i in 1..out.len() {
+    let x = out[i]
+    var k = i - 1
+    while k >= 0 and first(x, out[k]) {
+      out[k + 1] = out[k]
+      k -= 1
+    }
+    out[k + 1] = x
+  }
+  out
+}
+
+// By priority, then when due, then id: the order jobs run in.
+private fn before(a: Rec, b: Rec) -> Bool {
+  if a.job.priority != b.job.priority {
+    return a.job.priority < b.job.priority
+  }
+  if a.run_at != b.run_at {
+    return a.run_at < b.run_at
+  }
+  a.job.id < b.job.id
+}
+
+private fn lower_id(a: Rec, b: Rec) -> Bool {
+  a.job.id < b.job.id
+}
+
+// Whether `x` is one of `xs`.
+fn listed(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+// ================================================================ the PostgreSQL store
+
+/*
+  Jobs in a PostgreSQL table: the default store. A job pushed inside a
+  transaction exists only if the transaction commits, so the order and its
+  receipt are saved together or not at all. Workers take jobs with
+  `FOR UPDATE SKIP LOCKED` (two never take the same one) and wake on
+  `LISTEN/NOTIFY` the moment one is pushed.
+
+    let store = queue.on_postgres(url)?          // a pool, the tables, and notifications
+    let in_tx = queue.postgres(tx)               // any connection: a transaction's too
+*/
+fn on_postgres(url: String) -> Store! {
+  let db = postgres.pool(url, 8)?
+  install(db)?
+  var s = postgres_store(db, url)
+  let close = s.close
+  s.close = fn() {
+    close()
+    db.close()
+  }
+  s
+}
+
+// The store on a connection you hold (a pool, or a transaction to push in).
+// Its workers look for jobs on a timer: use `on_postgres` for a worker.
+fn postgres(db: postgres.Conn) -> Store {
+  postgres_store(db, "")
+}
+
+/*
+  The tables' version, written on binx_jobs as its comment. Change it
+  whenever schema() changes, so programs already installed run it again.
+*/
+let SCHEMA_VERSION = "binx-queue schema 2"
+
+/*
+  The tables and their indexes: `on_postgres` makes them, or run this in a
+  migration (`queue.schema()` gives the SQL). Safe to run again, and cheap:
+  when the tables are already this version, nothing runs (no ALTER, so no
+  lock on the table, however many programs start).
+*/
+fn install(db: postgres.Conn) -> ! {
+  let rows = db.query("select coalesce(obj_description(to_regclass('binx_jobs'), 'pg_class'), '') as version", [])?
+  if rows.len() > 0 and (rows[0].string("version") ?? "") == SCHEMA_VERSION {
+    return
+  }
+  let _ = db.run(schema())?
+}
+
+// The SQL that makes the tables, for a migration tool.
+fn schema() -> String {
+  /*
+    The lock first: two programs installing at the same moment would
+    otherwise both create the table, and one fails in PostgreSQL's own
+    catalog ("if not exists" doesn't cover that race). One lock per
+    schema, so installs elsewhere don't wait; it lasts until the end of
+    the transaction these statements run in.
+  */
+  """
+  select pg_advisory_xact_lock(hashtext('binx_queue.install:' || current_schema()));
+
+  create table if not exists binx_jobs (
+    id            bigserial primary key,
+    queue         text not null default 'default',
+    kind          text not null,
+    payload       text not null default '',
+    state         text not null default 'ready'
+                  check (state in ('ready', 'running', 'done', 'dead', 'cancelled')),
+    priority      integer not null default 0,
+    attempt       integer not null default 0,
+    max_attempts  integer not null default 20,
+    timeout_ms    bigint not null default 900000,
+    run_at        timestamptz not null default now(),
+    unique_key    text,
+    last_error    text,
+    trace         text not null default '',
+    inserted_at   timestamptz not null default now(),
+    started_at    timestamptz,
+    finished_at   timestamptz
+  );
+
+  alter table binx_jobs add column if not exists options text not null default '';
+  alter table binx_jobs add column if not exists result text not null default '';
+  alter table binx_jobs add column if not exists progress text not null default '';
+  alter table binx_jobs add column if not exists unique_hold text;
+  alter table binx_jobs add column if not exists hold_until timestamptz;
+
+  drop index if exists binx_jobs_unique;
+
+  create index if not exists binx_jobs_ready
+    on binx_jobs (queue, priority, run_at, id) where state = 'ready';
+
+  create unique index if not exists binx_jobs_held
+    on binx_jobs (unique_hold) where unique_hold is not null;
+
+  create index if not exists binx_jobs_running
+    on binx_jobs (started_at) where state = 'running';
+
+  create table if not exists binx_queue_kv (
+    key         text primary key,
+    value       text not null default '',
+    items       jsonb not null default '[]',
+    expires_at  timestamptz
+  );
+
+  comment on table binx_jobs is '{SCHEMA_VERSION}';
+  """
+}
+
+// What a job carries beyond its columns, as JSON in `options`.
+type Options {
+  unique_for_ms: Int
+  unique_until_start: Bool
+  backoff_ms: List[Int]
+  retry_until_ms: Int
+  max_exceptions: Int
+  exceptions: Int
+  fail_on_timeout: Bool
+  meta: Map[String, String]
+}
+
+fn options_of(j: Job) -> String {
+  json.encode(Options(j.unique_for_ms, j.unique_until_start, j.backoff_ms, j.retry_until_ms,
+    j.max_exceptions, j.exceptions, j.fail_on_timeout, j.meta))
+}
+
+// `j` with the options read back from their JSON.
+fn with_options(j: Job, text: String) -> Job {
+  let o: Options? = json.decode(text)
+  match o {
+    none -> j
+    some(x) -> {
+      var out = j
+      out.unique_for_ms = x.unique_for_ms
+      out.unique_until_start = x.unique_until_start
+      out.backoff_ms = x.backoff_ms
+      out.retry_until_ms = x.retry_until_ms
+      out.max_exceptions = x.max_exceptions
+      out.exceptions = x.exceptions
+      out.fail_on_timeout = x.fail_on_timeout
+      out.meta = x.meta
+      out
+    }
+  }
+}
+
+let COLUMNS = "id, queue, kind, payload, state, priority, attempt, max_attempts, timeout_ms, unique_key, trace, options, coalesce(last_error, '') as last_error, result, progress, (extract(epoch from run_at) * 1000)::bigint as run_at_ms"
+
+private fn pg_job(r: postgres.Row) -> Job {
+  let j = Job(r.int("id") ?? 0, r.string("kind") ?? "", r.string("payload") ?? "",
+    r.string("queue") ?? "", r.int("priority") ?? 0, r.int("attempt") ?? 0,
+    r.int("max_attempts") ?? 1, r.int("timeout_ms") ?? 900_000, 0, 0,
+    r.string("unique_key"), r.string("trace") ?? "", 0, false, [], 0, 0, 0, false, {})
+  with_options(j, r.string("options") ?? "")
+}
+
+private fn pg_stored(r: postgres.Row) -> Stored {
+  let j = pg_job(r)
+  Stored(j.id, j.queue, j.kind, j.payload, r.string("state") ?? "", j.attempt, j.max_attempts,
+    r.string("last_error") ?? "", r.string("result") ?? "", r.string("progress") ?? "",
+    r.int("run_at_ms") ?? 0, j.meta)
+}
+
+private fn postgres_store(db: postgres.Conn, url: String) -> Store {
+  let c = Coord(
+    fn(key: String, ms: Int) -> Bool! {
+    let rows = db.query(
+      """
+        insert into binx_queue_kv (key, value, expires_at)
+        values ($1, 'locked', case when $2::bigint > 0 then now() + $2::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set value = 'locked', items = '[]', expires_at = excluded.expires_at
+          where binx_queue_kv.expires_at is not null and binx_queue_kv.expires_at <= now()
+        returning key
+        """,
+      [key, "{ms}"],
+    )?
+    rows.len() == 1
+  },
+    fn(key: String) -> ! {
+    let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
+  },
+    fn(key: String, by: Int, ms: Int) -> Int! {
+    let row = db.one(
+      """
+        insert into binx_queue_kv as kv (key, value, expires_at)
+        values ($1, $2, case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set
+          value = (case when kv.expires_at is not null and kv.expires_at <= now() then 0
+                        else coalesce(nullif(kv.value, '')::bigint, 0) end + $2::bigint)::text,
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= now()
+                            then excluded.expires_at else kv.expires_at end
+        returning value
+        """,
+      [key, "{by}", "{ms}"],
+    )?
+    (row.string("value") ?? "0").to_int() ?? 0
+  },
+    fn(key: String) -> String?! {
+    let rows = db.query(
+      "select value from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now())",
+      [key],
+    )?
+    if rows.len() == 0 {
+      return none
+    }
+    rows[0].string("value")
+  },
+    fn(key: String, value: String, ms: Int) -> ! {
+    let _ = db.exec(
+      """
+        insert into binx_queue_kv (key, value, expires_at)
+        values ($1, $2, case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set value = excluded.value, items = '[]', expires_at = excluded.expires_at
+        """,
+      [key, value, "{ms}"],
+    )?
+  },
+    fn(key: String) -> ! {
+    let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
+  },
+    fn(key: String, value: String, ms: Int) -> Int! {
+    let row = db.one(
+      """
+        insert into binx_queue_kv as kv (key, items, expires_at)
+        values ($1, jsonb_build_array($2::text),
+                case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set
+          items = case when kv.expires_at is not null and kv.expires_at <= now()
+                       then jsonb_build_array($2::text) else kv.items || jsonb_build_array($2::text) end,
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= now()
+                            then excluded.expires_at else kv.expires_at end
+        returning jsonb_array_length(items) as n
+        """,
+      [key, value, "{ms}"],
+    )?
+    row.int("n") ?? 0
+  },
+    fn(key: String) -> String?! {
+    let rows = db.query(
+      """
+        with old as (
+          select items->>0 as first from binx_queue_kv
+          where key = $1 and (expires_at is null or expires_at > now()) and jsonb_array_length(items) > 0
+          for update
+        )
+        update binx_queue_kv set items = items - 0 from old where key = $1
+        returning old.first
+        """,
+      [key],
+    )?
+    if rows.len() == 0 {
+      return none
+    }
+    rows[0].string("first")
+  },
+    fn(key: String) -> List[String]! {
+    let rows = db.query(
+      "delete from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now()) returning items::text as items",
+      [key],
+    )?
+    if rows.len() == 0 {
+      return []
+    }
+    let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
+    items ?? []
+  },
+  )
+
+  Store(
+    "postgres",
+    fn(jobs: List[Job]) -> List[Int]! { pg_push(db, jobs) },
+    fn(name: String, n: Int) -> List[Job]! { pg_claim(db, name, n) },
+    fn(j: Job, f: Finish) -> ! { pg_finish(db, j, f) },
+    fn(id: Int, progress: String) -> ! {
+    let _ = db.exec("update binx_jobs set progress = $2 where id = $1::bigint", ["{id}", progress])?
+  },
+    fn(id: Int) -> Stored?! {
+    let rows = db.query("select {COLUMNS} from binx_jobs where id = $1::bigint", ["{id}"])?
+    if rows.len() == 0 {
+      return none
+    }
+    pg_stored(rows[0])
+  },
+    fn(state: String, name: String, n: Int) -> List[Stored]! {
+    let rows = db.query(
+      """
+        select {COLUMNS} from binx_jobs
+        where ($1 = '' or state = $1) and ($2 = '' or queue = $2)
+        order by id limit $3::int
+        """,
+      [state, name, "{n}"],
+    )?
+    var out: List[Stored] = []
+    for r in rows {
+      out.push(pg_stored(r))
+    }
+    out
+  },
+    fn(id: Int, what: String) -> Bool! { pg_change(db, id, what) },
+    fn(name: String, state: String) -> Int! {
+    db.exec(
+      """
+        delete from binx_jobs
+        where ($1 = '' or queue = $1)
+          and (case when $2 = '' then state <> 'running' else state = $2 end)
+        """,
+      [name, state],
+    )
+  },
+    fn() -> Map[String, Int]! {
+    let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+    var out: Map[String, Int] = {}
+    for r in rows {
+      out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+    }
+    out
+  },
+    fn(grace: Int) -> Int! {
+    db.exec(
+      """
+        update binx_jobs set
+          state = case when attempt >= max_attempts then 'dead' else 'ready' end,
+          finished_at = case when attempt >= max_attempts then now() end,
+          unique_hold = case when attempt >= max_attempts then null else unique_hold end,
+          run_at = now(),
+          last_error = 'its worker stopped while running it'
+        where state = 'running'
+          and started_at < now() - (timeout_ms + $1::bigint) * interval '1 millisecond'
+        """,
+      ["{grace}"],
+    )
+  },
+    fn(ms: Int) -> Int! {
+    db.exec(
+      """
+        delete from binx_jobs
+        where state in ('done', 'cancelled')
+          and finished_at < now() - $1::bigint * interval '1 millisecond'
+        """,
+      ["{ms}"],
+    )
+  },
+    fn(names: List[String]) -> Wake?! {
+    if url == "" {
+      return none
+    }
+    let l = postgres.listen(url, ["binx_jobs"])?
+    let out: Channel[String] = channel()
+    spawn pg_forward(l, names, out)
+    // Stopping the listener closes its notes, which ends pg_forward.
+    Wake(out, fn() { l.stop() })
+  },
+    c,
+    fn() {},
+  )
+}
+
+// Notifications about `names` to the worker; ends when it closes `out`.
+private fn pg_forward(l: postgres.Listener, names: List[String], out: Channel[String]) {
+  for n in l.notes {
+    if listed(names, n.payload) {
+      out.send(n.payload)
+    }
+  }
+}
+
+private fn pg_push(db: postgres.Conn, jobs: List[Job]) -> List[Int]! {
+  var ids: List[Int] = []
+  for j in jobs {
+    let key = j.unique_key ?? ""
+    if key != "" {
+      // A hold for a time that's over lets the key go.
+      let _ = db.exec(
+        "update binx_jobs set unique_hold = null where unique_hold = $1 and hold_until is not null and hold_until <= now()",
+        [key],
+      )?
+    }
+    let rows = db.query(
+      """
+      insert into binx_jobs
+        (queue, kind, payload, priority, max_attempts, timeout_ms, run_at, unique_key, trace,
+         options, unique_hold, hold_until)
+      values
+        ($1, $2, $3, $4::int, $5::int, $6::bigint,
+         case when $7::bigint > 0 then to_timestamp($7::bigint / 1000.0)
+              else now() + $8::bigint * interval '1 millisecond' end,
+         $9, $10, $11, $9,
+         case when $12::bigint > 0 then now() + $12::bigint * interval '1 millisecond' end)
+      on conflict (unique_hold) where unique_hold is not null do nothing
+      returning id
+      """,
+      [j.queue, j.kind, j.payload, "{j.priority}", "{j.max_attempts}", "{j.timeout_ms}",
+      "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace, options_of(j), "{j.unique_for_ms}"],
+    )?
+
+    if rows.len() == 0 {
+      // The key is held: the job that holds it.
+      let same = db.query("select id from binx_jobs where unique_hold = $1", [key])?
+      ids.push(if same.len() > 0 { same[0].int("id") ?? 0 } else { 0 })
+      continue
+    }
+
+    // Wakes the workers of that queue (at commit, inside a transaction).
+    let _ = db.exec("select pg_notify('binx_jobs', $1)", [j.queue])?
+    ids.push(rows[0].int("id") ?? 0)
+  }
+  ids
+}
+
+private fn pg_claim(db: postgres.Conn, name: String, n: Int) -> List[Job]! {
+  // The update gives its rows in no order: sorted again after.
   let rows = db.query(
     """
-    select id, queue, kind, payload, state, attempt, coalesce(last_error, '') as last_error
-    from binx_jobs where state = 'dead' order by finished_at, id
+    with taken as (
+      update binx_jobs
+      set state = 'running', attempt = attempt + 1, started_at = now(),
+        unique_hold = case when options like '%"unique_until_start":true%' then null else unique_hold end
+      where id in (
+        select id from binx_jobs
+        where queue = $1 and state = 'ready' and run_at <= now()
+        order by priority, run_at, id
+        limit $2::int
+        for update skip locked
+      )
+      returning *
+    )
+    select {COLUMNS} from taken order by priority, run_at, id
     """,
-    [],
+    [name, "{n}"],
   )?
-  var out: List[Stored] = []
+  var jobs: List[Job] = []
   for r in rows {
-    out.push(Stored(r.int("id") ?? 0, r.string("queue") ?? "", r.string("kind") ?? "",
-      r.string("payload") ?? "", r.string("state") ?? "", r.int("attempt") ?? 0,
-      r.string("last_error") ?? ""))
+    jobs.push(pg_job(r))
   }
-  out
+  jobs
 }
 
-// Runs a dead or cancelled job again, from its first try.
-fn retry(db: postgres.Conn, id: Int) -> ! {
-  let n = db.exec(
+private fn pg_finish(db: postgres.Conn, j: Job, f: Finish) -> ! {
+  let back = if f.counted { 0 } else { 1 }
+  var done = j
+  done.exceptions = f.errors
+  let _ = db.exec(
     """
-    update binx_jobs set state = 'ready', attempt = 0, run_at = now(), finished_at = null
-    where id = $1::bigint and state in ('dead', 'cancelled')
+    update binx_jobs set
+      state = $2,
+      last_error = nullif($3, ''),
+      result = $4,
+      options = $5,
+      attempt = attempt - $6::int,
+      run_at = case when $2 = 'ready' then now() + $7::bigint * interval '1 millisecond' else run_at end,
+      finished_at = case when $2 = 'ready' then null else now() end,
+      unique_hold = case when $2 in ('dead', 'cancelled') then null else unique_hold end
+    where id = $1::bigint and state = 'running'
     """,
-    ["{id}"],
+    ["{j.id}", f.state, f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}"],
   )?
-  if n == 0 {
-    return NotFound("queue: no dead or cancelled job {id}")
-  }
-  let q = db.one("select queue from binx_jobs where id = $1::bigint", ["{id}"])?
-  db.exec("select pg_notify('binx_jobs', $1)", [q.string("queue") ?? "default"])?
 }
 
-// Removes a job that hasn't started: waiting, dead or cancelled.
-fn delete(db: postgres.Conn, id: Int) -> ! {
-  let n = db.exec("delete from binx_jobs where id = $1::bigint and state <> 'running'", ["{id}"])?
-  if n == 0 {
-    return NotFound("queue: no job {id} that isn't running")
+private fn pg_change(db: postgres.Conn, id: Int, what: String) -> Bool! {
+  if what == "retry" {
+    let rows = db.query(
+      """
+      update binx_jobs set state = 'ready', attempt = 0, run_at = now(), finished_at = null,
+        unique_hold = case when unique_key is not null and not exists (
+          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key
+        ) then unique_key end
+      where id = $1::bigint and state in ('dead', 'cancelled')
+      returning queue
+      """,
+      ["{id}"],
+    )?
+    if rows.len() == 0 {
+      return false
+    }
+    let _ = db.exec("select pg_notify('binx_jobs', $1)", [rows[0].string("queue") ?? "default"])?
+    return true
+  }
+  if what == "cancel" {
+    let n = db.exec(
+      "update binx_jobs set state = 'cancelled', finished_at = now(), unique_hold = null where id = $1::bigint and state = 'ready'",
+      ["{id}"],
+    )?
+    return n > 0
+  }
+  if what == "delete" {
+    let n = db.exec("delete from binx_jobs where id = $1::bigint and state <> 'running'", ["{id}"])?
+    return n > 0
+  }
+  Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+}
+
+// ================================================================ the SQLite store
+
+/*
+  Jobs in a SQLite file: one program, or several on the same computer,
+  without a server. Every operation is one statement, which SQLite runs
+  whole under its write lock, so two workers never take the same job (the
+  file is opened in WAL mode, with a busy timeout, by `sqlite.open`).
+  Workers of this program are woken as soon as a job is pushed; workers in
+  other programs look on their timer (`poll_every`).
+
+    let s = queue.on_sqlite("storage/jobs.db")?
+*/
+fn on_sqlite(path: String) -> Store! {
+  let db = sqlite.pool(path, 4)?
+  sqlite_install(db) catch e {
+    db.close()
+    return e
+  }
+  var s = sqlite_store(db)
+  let close = s.close
+  s.close = fn() {
+    close()
+    db.close()
+  }
+  s
+}
+
+// The store on a connection you hold (a pool, or a transaction to push in
+// together with your own rows).
+fn sqlite(db: sqlite.Conn) -> Store {
+  sqlite_store(db)
+}
+
+/*
+  The tables' version, kept in binx_queue_meta. Change it whenever
+  sqlite_schema() changes, so files made earlier get the new parts.
+*/
+let SQLITE_VERSION = "binx-queue sqlite schema 1"
+
+/*
+  The tables and their indexes in a SQLite file: `on_sqlite` makes them.
+  Safe to run again, and cheap when they're already this version.
+*/
+fn sqlite_install(db: sqlite.Conn) -> ! {
+  let has = db.query("select name from sqlite_master where type = 'table' and name = 'binx_queue_meta'", [])?
+  if has.len() > 0 {
+    let rows = db.query("select value from binx_queue_meta where key = 'schema'", [])?
+    if rows.len() > 0 and (rows[0].string("value") ?? "") == SQLITE_VERSION {
+      return
+    }
+  }
+  // Two programs at once: the write lock makes the second wait, then find
+  // everything made.
+  db.transaction_with("immediate", fn(c: sqlite.Conn) -> ! {
+    let _ = c.run(sqlite_schema())?
+    let _ = c.exec("insert into binx_queue_meta (key, value) values ('schema', ?1) on conflict (key) do update set value = excluded.value", [SQLITE_VERSION])?
+  })
+}
+
+// The SQL that makes the tables in SQLite. Times are Unix milliseconds.
+fn sqlite_schema() -> String {
+  """
+  create table if not exists binx_jobs (
+    id            integer primary key autoincrement,
+    queue         text not null default 'default',
+    kind          text not null,
+    payload       text not null default '',
+    state         text not null default 'ready'
+                  check (state in ('ready', 'running', 'done', 'dead', 'cancelled')),
+    priority      integer not null default 0,
+    attempt       integer not null default 0,
+    max_attempts  integer not null default 20,
+    timeout_ms    integer not null default 900000,
+    run_at        integer not null,
+    unique_key    text,
+    last_error    text,
+    trace         text not null default '',
+    options       text not null default '',
+    result        text not null default '',
+    progress      text not null default '',
+    unique_hold   text,
+    hold_until    integer,
+    inserted_at   integer not null,
+    started_at    integer,
+    finished_at   integer
+  );
+
+  create index if not exists binx_jobs_ready
+    on binx_jobs (queue, priority, run_at, id) where state = 'ready';
+
+  create unique index if not exists binx_jobs_held
+    on binx_jobs (unique_hold) where unique_hold is not null;
+
+  create index if not exists binx_jobs_running
+    on binx_jobs (started_at) where state = 'running';
+
+  create table if not exists binx_queue_kv (
+    key         text primary key,
+    value       text not null default '',
+    items       text not null default '[]',
+    shifted     text,
+    expires_at  integer
+  );
+
+  create table if not exists binx_queue_meta (
+    key    text primary key,
+    value  text not null
+  );
+  """
+}
+
+let SQ_COLUMNS = "id, queue, kind, payload, state, priority, attempt, max_attempts, timeout_ms, unique_key, trace, options, coalesce(last_error, '') as last_error, result, progress, run_at as run_at_ms"
+
+private fn sq_job(r: sqlite.Row) -> Job {
+  let j = Job(r.int("id") ?? 0, r.string("kind") ?? "", r.string("payload") ?? "",
+    r.string("queue") ?? "", r.int("priority") ?? 0, r.int("attempt") ?? 0,
+    r.int("max_attempts") ?? 1, r.int("timeout_ms") ?? 900_000, 0, 0,
+    r.string("unique_key"), r.string("trace") ?? "", 0, false, [], 0, 0, 0, false, {})
+  with_options(j, r.string("options") ?? "")
+}
+
+private fn sq_stored(r: sqlite.Row) -> Stored {
+  let j = sq_job(r)
+  Stored(j.id, j.queue, j.kind, j.payload, r.string("state") ?? "", j.attempt, j.max_attempts,
+    r.string("last_error") ?? "", r.string("result") ?? "", r.string("progress") ?? "",
+    r.int("run_at_ms") ?? 0, j.meta)
+}
+
+private fn int_value(n: Int) -> sqlite.Value {
+  sqlite.integer(n)
+}
+
+private fn text_value(s: String) -> sqlite.Value {
+  sqlite.text(s)
+}
+
+private fn maybe_text(s: String?) -> sqlite.Value {
+  match s {
+    some(x) -> sqlite.text(x)
+    none -> sqlite.null_value()
   }
 }
 
-// How many jobs are in each state, per queue ("emails/ready" -> 3): for a
-// dashboard or a metric.
-fn counts(db: postgres.Conn) -> Map[String, Int]! {
-  let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
-  var out: Map[String, Int] = {}
-  for r in rows {
-    out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+// A time to live in ms from now, or NULL for always.
+private fn sq_expiry(now: Int, ms: Int) -> sqlite.Value {
+  if ms > 0 { sqlite.integer(now + ms) } else { sqlite.null_value() }
+}
+
+private fn sqlite_store(db: sqlite.Conn) -> Store {
+  let hub: Channel[HubAsk] = channel()
+  spawn wake_hub(hub)
+
+  let c = Coord(
+    fn(key: String, ms: Int) -> Bool! {
+    let now = time.now().unix_ms()
+    let rows = db.query_with(
+      """
+        insert into binx_queue_kv (key, value, expires_at) values (?1, 'locked', ?2)
+        on conflict (key) do update set value = 'locked', items = '[]', expires_at = excluded.expires_at
+          where binx_queue_kv.expires_at is not null and binx_queue_kv.expires_at <= ?3
+        returning key
+        """,
+      [text_value(key), sq_expiry(now, ms), int_value(now)],
+    )?
+    rows.len() == 1
+  },
+    fn(key: String) -> ! {
+    let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
+  },
+    fn(key: String, by: Int, ms: Int) -> Int! {
+    let now = time.now().unix_ms()
+    let row = db.one_with(
+      """
+        insert into binx_queue_kv as kv (key, value, expires_at) values (?1, ?2, ?3)
+        on conflict (key) do update set
+          value = (case when kv.expires_at is not null and kv.expires_at <= ?4 then 0
+                        else coalesce(cast(nullif(kv.value, '') as integer), 0) end + ?2),
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= ?4
+                            then excluded.expires_at else kv.expires_at end
+        returning cast(value as integer) as value
+        """,
+      [text_value(key), int_value(by), sq_expiry(now, ms), int_value(now)],
+    )?
+    row.int("value") ?? 0
+  },
+    fn(key: String) -> String?! {
+    let rows = db.query_with(
+      "select value from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2)",
+      [text_value(key), int_value(time.now().unix_ms())],
+    )?
+    if rows.len() == 0 {
+      return none
+    }
+    rows[0].string("value")
+  },
+    fn(key: String, value: String, ms: Int) -> ! {
+    let now = time.now().unix_ms()
+    let _ = db.exec_with(
+      """
+        insert into binx_queue_kv (key, value, expires_at) values (?1, ?2, ?3)
+        on conflict (key) do update set value = excluded.value, items = '[]', expires_at = excluded.expires_at
+        """,
+      [text_value(key), text_value(value), sq_expiry(now, ms)],
+    )?
+  },
+    fn(key: String) -> ! {
+    let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
+  },
+    fn(key: String, value: String, ms: Int) -> Int! {
+    let now = time.now().unix_ms()
+    let row = db.one_with(
+      """
+        insert into binx_queue_kv as kv (key, items, expires_at) values (?1, json_array(?2), ?3)
+        on conflict (key) do update set
+          items = case when kv.expires_at is not null and kv.expires_at <= ?4
+                       then json_array(?2) else json_insert(kv.items, '$[#]', ?2) end,
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= ?4
+                            then excluded.expires_at else kv.expires_at end
+        returning json_array_length(items) as n
+        """,
+      [text_value(key), text_value(value), sq_expiry(now, ms), int_value(now)],
+    )?
+    row.int("n") ?? 0
+  },
+    fn(key: String) -> String?! {
+    // SET sees the row as it was: the first item kept aside, then removed.
+    let rows = db.query_with(
+      """
+        update binx_queue_kv set shifted = json_extract(items, '$[0]'), items = json_remove(items, '$[0]')
+        where key = ?1 and (expires_at is null or expires_at > ?2) and json_array_length(items) > 0
+        returning shifted
+        """,
+      [text_value(key), int_value(time.now().unix_ms())],
+    )?
+    if rows.len() == 0 {
+      return none
+    }
+    rows[0].string("shifted")
+  },
+    fn(key: String) -> List[String]! {
+    let rows = db.query_with(
+      "delete from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2) returning items",
+      [text_value(key), int_value(time.now().unix_ms())],
+    )?
+    if rows.len() == 0 {
+      return []
+    }
+    let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
+    items ?? []
+  },
+  )
+
+  Store(
+    "sqlite",
+    fn(jobs: List[Job]) -> List[Int]! { sq_push(db, hub, jobs) },
+    fn(name: String, n: Int) -> List[Job]! { sq_claim(db, name, n) },
+    fn(j: Job, f: Finish) -> ! { sq_finish(db, j, f) },
+    fn(id: Int, progress: String) -> ! {
+    let _ = db.exec_with("update binx_jobs set progress = ?2 where id = ?1", [int_value(id), text_value(progress)])?
+  },
+    fn(id: Int) -> Stored?! {
+    let rows = db.query_with("select {SQ_COLUMNS} from binx_jobs where id = ?1", [int_value(id)])?
+    if rows.len() == 0 {
+      return none
+    }
+    sq_stored(rows[0])
+  },
+    fn(state: String, name: String, n: Int) -> List[Stored]! {
+    let rows = db.query_with(
+      """
+        select {SQ_COLUMNS} from binx_jobs
+        where (?1 = '' or state = ?1) and (?2 = '' or queue = ?2)
+        order by id limit ?3
+        """,
+      [text_value(state), text_value(name), int_value(n)],
+    )?
+    var out: List[Stored] = []
+    for r in rows {
+      out.push(sq_stored(r))
+    }
+    out
+  },
+    fn(id: Int, what: String) -> Bool! { sq_change(db, hub, id, what) },
+    fn(name: String, state: String) -> Int! {
+    db.exec(
+      """
+        delete from binx_jobs
+        where (?1 = '' or queue = ?1)
+          and (case when ?2 = '' then state <> 'running' else state = ?2 end)
+        """,
+      [name, state],
+    )
+  },
+    fn() -> Map[String, Int]! {
+    let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+    var out: Map[String, Int] = {}
+    for r in rows {
+      out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+    }
+    out
+  },
+    fn(grace: Int) -> Int! {
+    let now = time.now().unix_ms()
+    db.exec_with(
+      """
+        update binx_jobs set
+          state = case when attempt >= max_attempts then 'dead' else 'ready' end,
+          finished_at = case when attempt >= max_attempts then ?1 end,
+          unique_hold = case when attempt >= max_attempts then null else unique_hold end,
+          run_at = ?1,
+          last_error = 'its worker stopped while running it'
+        where state = 'running' and started_at < ?1 - (timeout_ms + ?2)
+        """,
+      [int_value(now), int_value(grace)],
+    )
+  },
+    fn(ms: Int) -> Int! {
+    db.exec_with(
+      "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < ?1",
+      [int_value(time.now().unix_ms() - ms)],
+    )
+  },
+    fn(names: List[String]) -> Wake?! {
+    let ch: Channel[String] = channel()
+    let id = crypto.random_bytes(6).hex()
+    hub.send(Watch(id, names, ch))
+    Wake(ch, fn() { hub.send(Unwatch(id)) })
+  },
+    c,
+    fn() { hub.send(Stop) },
+  )
+}
+
+private fn sq_push(db: sqlite.Conn, hub: Channel[HubAsk], jobs: List[Job]) -> List[Int]! {
+  var ids: List[Int] = []
+  for j in jobs {
+    let now = time.now().unix_ms()
+    let key = j.unique_key ?? ""
+    if key != "" {
+      // A hold for a time that's over lets the key go.
+      let _ = db.exec_with(
+        "update binx_jobs set unique_hold = null where unique_hold = ?1 and hold_until is not null and hold_until <= ?2",
+        [text_value(key), int_value(now)],
+      )?
+    }
+    let rows = db.query_with(
+      """
+      insert into binx_jobs
+        (queue, kind, payload, priority, max_attempts, timeout_ms, run_at, unique_key, trace,
+         options, unique_hold, hold_until, inserted_at)
+      values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?8, ?11, ?12)
+      on conflict do nothing
+      returning id
+      """,
+      [text_value(j.queue), text_value(j.kind), text_value(j.payload), int_value(j.priority),
+      int_value(j.max_attempts), int_value(j.timeout_ms), int_value(first_run(j, now)),
+      maybe_text(j.unique_key), text_value(j.trace), text_value(options_of(j)),
+      sq_expiry(now, j.unique_for_ms), int_value(now)],
+    )?
+
+    if rows.len() == 0 {
+      // The key is held: the job that holds it.
+      let same = db.query("select id from binx_jobs where unique_hold = ?1", [key])?
+      ids.push(if same.len() > 0 { same[0].int("id") ?? 0 } else { 0 })
+      continue
+    }
+    hub.send(Tell(j.queue))
+    ids.push(rows[0].int("id") ?? 0)
+  }
+  ids
+}
+
+private fn sq_claim(db: sqlite.Conn, name: String, n: Int) -> List[Job]! {
+  let now = time.now().unix_ms()
+  let rows = db.query_with(
+    """
+    update binx_jobs
+    set state = 'running', attempt = attempt + 1, started_at = ?1,
+      unique_hold = case when options like '%"unique_until_start":true%' then null else unique_hold end
+    where id in (
+      select id from binx_jobs
+      where queue = ?2 and state = 'ready' and run_at <= ?1
+      order by priority, run_at, id
+      limit ?3
+    )
+    returning {SQ_COLUMNS}
+    """,
+    [int_value(now), text_value(name), int_value(n)],
+  )?
+
+  // RETURNING gives the rows in no set order: in the order taken again.
+  var left: List[sqlite.Row] = rows
+  var jobs: List[Job] = []
+  while left.len() > 0 {
+    var best = 0
+    for i in 1..left.len() {
+      if sq_before(left[i], left[best]) {
+        best = i
+      }
+    }
+    jobs.push(sq_job(left[best]))
+    var rest: List[sqlite.Row] = []
+    for i in 0..left.len() {
+      if i != best {
+        rest.push(left[i])
+      }
+    }
+    left = rest
+  }
+  jobs
+}
+
+// Whether `a` runs before `b`: priority, then time, then id.
+private fn sq_before(a: sqlite.Row, b: sqlite.Row) -> Bool {
+  let pa = a.int("priority") ?? 0
+  let pb = b.int("priority") ?? 0
+  if pa != pb {
+    return pa < pb
+  }
+  let ta = a.int("run_at_ms") ?? 0
+  let tb = b.int("run_at_ms") ?? 0
+  if ta != tb {
+    return ta < tb
+  }
+  (a.int("id") ?? 0) < (b.int("id") ?? 0)
+}
+
+private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
+  let back = if f.counted { 0 } else { 1 }
+  var done = j
+  done.exceptions = f.errors
+  let now = time.now().unix_ms()
+  let _ = db.exec_with(
+    """
+    update binx_jobs set
+      state = ?2,
+      last_error = nullif(?3, ''),
+      result = ?4,
+      options = ?5,
+      attempt = attempt - ?6,
+      run_at = case when ?2 = 'ready' then ?7 + ?8 else run_at end,
+      finished_at = case when ?2 = 'ready' then null else ?7 end,
+      unique_hold = case when ?2 in ('dead', 'cancelled') then null else unique_hold end
+    where id = ?1 and state = 'running'
+    """,
+    [int_value(j.id), text_value(f.state), text_value(f.error), text_value(f.result),
+    text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms)],
+  )?
+}
+
+private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: String) -> Bool! {
+  let now = time.now().unix_ms()
+  if what == "retry" {
+    let rows = db.query_with(
+      """
+      update binx_jobs set state = 'ready', attempt = 0, run_at = ?2, finished_at = null,
+        unique_hold = case when unique_key is not null and not exists (
+          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key
+        ) then unique_key end
+      where id = ?1 and state in ('dead', 'cancelled')
+      returning queue
+      """,
+      [int_value(id), int_value(now)],
+    )?
+    if rows.len() == 0 {
+      return false
+    }
+    hub.send(Tell(rows[0].string("queue") ?? "default"))
+    return true
+  }
+  if what == "cancel" {
+    let n = db.exec_with(
+      "update binx_jobs set state = 'cancelled', finished_at = ?2, unique_hold = null where id = ?1 and state = 'ready'",
+      [int_value(id), int_value(now)],
+    )?
+    return n > 0
+  }
+  if what == "delete" {
+    let n = db.exec_with("delete from binx_jobs where id = ?1 and state <> 'running'", [int_value(id)])?
+    return n > 0
+  }
+  Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+}
+
+// ---------------------------------------------------------------- waking workers in this program
+
+enum HubAsk {
+  Watch(id: String, names: List[String], ch: Channel[String])
+  Unwatch(id: String)
+  Tell(queue: String)
+  Stop
+}
+
+type Watcher {
+  id: String
+  names: List[String]
+  ch: Channel[String]
+}
+
+// The workers waiting on a store, told of each job pushed to their queues.
+private fn wake_hub(box: Channel[HubAsk]) {
+  var watching: List[Watcher] = []
+  for a in box {
+    match a {
+      Watch(id, names, ch) -> watching.push(Watcher(id, names, ch))
+      Unwatch(id) -> {
+        var kept: List[Watcher] = []
+        for w in watching {
+          if w.id == id {
+            w.ch.close()
+          } else {
+            kept.push(w)
+          }
+        }
+        watching = kept
+      }
+      Tell(q) -> {
+        for w in watching {
+          if listed(w.names, q) {
+            w.ch.send(q)
+          }
+        }
+      }
+      Stop -> {
+        for w in watching {
+          w.ch.close()
+        }
+        return
+      }
+    }
+  }
+}
+
+// ================================================================ pushing and managing jobs
+
+/*
+  Pushes `j` to the store: its id. A unique job already waiting gives the
+  id of the one that waits. On the PostgreSQL store, a store made with
+  `queue.postgres(tx)` pushes in that transaction.
+*/
+fn push(s: Store, j: Job) -> Int! {
+  let ids = push_all(s, [j])?
+  ids[0]
+}
+
+// Pushes several jobs at once (one round trip on most stores): their ids,
+// in the same order.
+fn push_all(s: Store, jobs: List[Job]) -> List[Int]! {
+  var plain: List[Job] = []
+  var at: List[Int] = []
+  var ids: List[Int] = []
+  for j in jobs {
+    check(j)?
+    ids.push(0)
+  }
+
+  var i = 0
+  while i < jobs.len() {
+    let j = jobs[i]
+    if j.meta.has("group") {
+      ids[i] = gather(s, j)?
+    } else {
+      var x = j
+      if j.meta.has("sequence") {
+        let c = need_coord(s, "a job in sequence")?
+        let add = c.add
+        let n = add("binx.seq:{j.meta["sequence"] ?? ""}:pushed", 1, 0)?
+        x.meta["sequence_n"] = "{n}"
+      }
+      plain.push(x)
+      at.push(i)
+    }
+    i += 1
+  }
+
+  if plain.len() > 0 {
+    let push = s.push
+    let got = push(plain)?
+    var k = 0
+    while k < got.len() {
+      ids[at[k]] = got[k]
+      k += 1
+    }
+  }
+  ids
+}
+
+// One job, as the store keeps it: none if there's no such job.
+fn find(s: Store, id: Int) -> Stored?! {
+  let find = s.find
+  find(id)
+}
+
+// Jobs in a state ("ready", "running", "done", "dead", "cancelled", or ""
+// for all), of a queue ("" for all), oldest first, at most `n`.
+fn list(s: Store, state: String, queue_name: String, n: Int) -> List[Stored]! {
+  let list = s.list
+  list(state, queue_name, n)
+}
+
+// The jobs that failed every try, oldest first, at most `n`.
+fn dead(s: Store, n: Int) -> List[Stored]! {
+  list(s, "dead", "", n)
+}
+
+// Runs a dead or cancelled job again, from its first try: whether it was
+// one.
+fn retry(s: Store, id: Int) -> Bool! {
+  let change = s.change
+  change(id, "retry")
+}
+
+// Retries every dead job of a queue ("" for all): how many.
+fn retry_all(s: Store, queue_name: String) -> Int! {
+  var n = 0
+  for st in list(s, "dead", queue_name, 1_000_000)? {
+    if retry(s, st.id)? {
+      n += 1
+    }
+  }
+  n
+}
+
+// Cancels a job that waits: whether it was waiting. One in a sequence
+// lets the next go.
+fn cancel(s: Store, id: Int) -> Bool! {
+  let found = find(s, id)?
+  let change = s.change
+  let done = change(id, "cancel")?
+  if done {
+    match found {
+      some(st) -> sequence_moves_on(s, st.meta)
+      none -> {}
+    }
+  }
+  done
+}
+
+// Deletes a job that isn't running: whether there was one.
+fn delete(s: Store, id: Int) -> Bool! {
+  let found = find(s, id)?
+  let change = s.change
+  let done = change(id, "delete")?
+  if done {
+    match found {
+      some(st) -> {
+        if st.state == "ready" {
+          sequence_moves_on(s, st.meta)
+        }
+      }
+      none -> {}
+    }
+  }
+  done
+}
+
+// Removes a queue's jobs ("" for every queue) in a state ("" for every
+// state but running): how many. `queue.clear(store, "emails", "dead")`
+// empties the dead jobs of "emails".
+fn clear(s: Store, queue_name: String, state: String) -> Int! {
+  let clear = s.clear
+  clear(queue_name, state)
+}
+
+// How many jobs each queue has in each state: {"emails/ready": 3, ...}.
+fn counts(s: Store) -> Map[String, Int]! {
+  let counts = s.counts
+  counts()
+}
+
+// How many jobs of `queue_name` wait to run.
+fn size(s: Store, queue_name: String) -> Int! {
+  (counts(s)?)["{queue_name}/ready"] ?? 0
+}
+
+// Stops the workers of every program from taking jobs of `queue_name`
+// (the running ones finish); `resume` lets them again.
+fn pause(s: Store, queue_name: String) -> ! {
+  let c = need_coord(s, "pausing a queue")?
+  let set = c.set
+  set("binx.paused:{queue_name}", "1", 0)
+}
+
+fn resume(s: Store, queue_name: String) -> ! {
+  let c = need_coord(s, "pausing a queue")?
+  let forget = c.forget
+  forget("binx.paused:{queue_name}")
+}
+
+// Whether `queue_name` is paused.
+fn paused(s: Store, queue_name: String) -> Bool! {
+  match s.coord {
+    none -> false
+    some(c) -> {
+      let get = c.get
+      match get("binx.paused:{queue_name}")? {
+        some(_) -> true
+        none -> false
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- what a handler can say
+
+/*
+  A handler returns `!`: ok when the job is done, a failure when it isn't.
+  A failure is tried again later (or set aside as dead after its last
+  try); `Invalid` cancels the job, since no later try can fix its input.
+  These say something else:
+
+    return queue.release(30_000)    // try again in 30 s (counts as a try)
+    return queue.snooze(60_000)     // not now: in a minute (doesn't count)
+    return queue.fail_now("...")    // dead now, without trying again
+    return queue.cancel_now("...")  // cancelled: no error, nothing to retry
+*/
+fn release(ms: Int) -> ! {
+  Failed("released for {ms} ms", {"binx.queue": "release", "ms": "{ms}"})
+}
+
+fn snooze(ms: Int) -> ! {
+  Failed("snoozed for {ms} ms", {"binx.queue": "snooze", "ms": "{ms}"})
+}
+
+fn fail_now(message: String) -> ! {
+  Failed(message, {"binx.queue": "dead"})
+}
+
+fn cancel_now(reason: String) -> ! {
+  Failed(reason, {"binx.queue": "cancel"})
+}
+
+// Leaves what the job produced (a file's address, a total), kept with it
+// and shown by `find`.
+fn result(text: String) {
+  process.put("binx.queue.result", text)
+}
+
+// Records how far the job has come ("40%", "row 1200 of 3000"), while it
+// runs: `find` and the dashboard show it.
+fn progress(j: Job, text: String) {
+  let w = process.get("binx.queue.worker") ?? ""
+  if w == "" {
+    return
+  }
+  let ch: Channel[Progress] = channel_named("binx.queue.progress.{w}")
+  ch.send(Progress(j.id, text))
+}
+
+type Progress {
+  id: Int
+  text: String
+}
+
+// ================================================================ chains
+
+/*
+  Jobs that run one after the other: each starts once the one before is
+  done. If one fails for good (dead or cancelled), the rest don't run, and
+  `on_failure` (a job) is pushed instead.
+
+    queue.push(store, queue.chain([
+      queue.job("resize", id),
+      queue.job("watermark", id),
+      queue.job("publish", id),
+    ]).on_failure(queue.job("tell_editor", id)).first())?
+*/
+type Chain {
+  jobs: List[Job]
+  failure: Job?
+
+  // Pushed when a job of the chain fails for good.
+  fn on_failure(self, j: Job) -> Chain {
+    var c = self
+    c.failure = j
+    c
+  }
+
+  // The chain's first job, carrying the rest: push it.
+  fn first(self) -> Job {
+    if self.jobs.len() == 0 {
+      panic("queue: a chain needs at least one job")
+    }
+    var head = self.jobs[0]
+    var rest: List[String] = []
+    for i in 1..self.jobs.len() {
+      rest.push(encode(self.jobs[i]))
+    }
+    if rest.len() > 0 {
+      head.meta["chain"] = json.encode(rest)
+    }
+    match self.failure {
+      some(f) -> head.meta["chain_failure"] = encode(f)
+      none -> {}
+    }
+    head
+  }
+}
+
+fn chain(jobs: List[Job]) -> Chain {
+  Chain(jobs, none)
+}
+
+// After a job is done: the next of its chain, carrying the rest.
+private fn next_in_chain(j: Job) -> Job? {
+  let rest_read: List[String]? = json.decode(j.meta["chain"] ?? "")
+  let rest = rest_read ?? []
+  if rest.len() == 0 {
+    return none
+  }
+  var next = decode(rest[0]) catch _ {
+    return none
+  }
+  var more: List[String] = []
+  for i in 1..rest.len() {
+    more.push(rest[i])
+  }
+  if more.len() > 0 {
+    next.meta["chain"] = json.encode(more)
+  }
+  if j.meta.has("chain_failure") {
+    next.meta["chain_failure"] = j.meta["chain_failure"] ?? ""
+  }
+  // A chain inside a batch stays in it.
+  copy_meta(j, next, ["batch", "workflow", "workflow_step"])
+}
+
+private fn copy_meta(from: Job, to: Job, keys: List[String]) -> Job {
+  var out = to
+  for k in keys {
+    match from.meta[k] {
+      some(v) -> out.meta[k] = v
+      none -> {}
+    }
   }
   out
+}
+
+// ================================================================ batches
+
+/*
+  Jobs that run at the same time, followed as one: their progress, and
+  jobs pushed when all are done (`then`), when one fails for good
+  (`catch`), and in any case at the end (`finally`). Laravel's batches.
+
+    let id = queue.batch([queue.job("import_rows", "1-1000"), queue.job("import_rows", "1001-2000")])
+      .then(queue.job("tell_admin", "import done"))
+      .catch(queue.job("tell_admin", "import failed"))
+      .named("import march")
+      .dispatch(store)?
+
+    queue.batch_status(store, id)?     // total, pending, failed, done...
+    queue.cancel_batch(store, id)?     // jobs not started yet are skipped
+
+  The store keeps a batch's numbers with its locks and counters (a
+  memory or PostgreSQL store has them; give others `with_coord`).
+*/
+type Batch {
+  jobs: List[Job]
+  name: String
+  then_job: Job?
+  catch_job: Job?
+  finally_job: Job?
+  allow_failures: Bool
+
+  fn then(self, j: Job) -> Batch {
+    var b = self
+    b.then_job = j
+    b
+  }
+
+  fn catch(self, j: Job) -> Batch {
+    var b = self
+    b.catch_job = j
+    b
+  }
+
+  fn finally(self, j: Job) -> Batch {
+    var b = self
+    b.finally_job = j
+    b
+  }
+
+  // A name to tell it apart in the dashboard.
+  fn named(self, name: String) -> Batch {
+    var b = self
+    b.name = name
+    b
+  }
+
+  // A job that fails for good doesn't stop the batch: `then` still runs
+  // when the rest are done.
+  fn allowing_failures(self) -> Batch {
+    var b = self
+    b.allow_failures = true
+    b
+  }
+
+  // Pushes the batch: its id.
+  fn dispatch(self, s: Store) -> String! {
+    let c = need_coord(s, "a batch")?
+    let id = crypto.random_bytes(8).hex()
+    let info = BatchInfo(id, self.name, self.jobs.len(), self.allow_failures,
+      encoded(self.then_job), encoded(self.catch_job), encoded(self.finally_job))
+    let set = c.set
+    let add = c.add
+    set("binx.batch:{id}", json.encode(info), BATCH_KEPT)?
+    add("binx.batch:{id}:pending", self.jobs.len(), BATCH_KEPT)?
+
+    if self.jobs.len() == 0 {
+      // Nothing to wait for: done now.
+      batch_over(s, c, info)?
+      return id
+    }
+    var tagged: List[Job] = []
+    for j in self.jobs {
+      var x = j
+      x.meta["batch"] = id
+      tagged.push(x)
+    }
+    push_all(s, tagged)?
+    id
+  }
+}
+
+fn batch(jobs: List[Job]) -> Batch {
+  Batch(jobs, "", none, none, none, false)
+}
+
+// A batch's numbers are kept a week.
+let BATCH_KEPT = 604_800_000
+
+private fn batch_info(text: String?) -> BatchInfo? {
+  match text {
+    some(t) -> {
+      let b: BatchInfo? = json.decode(t)
+      b
+    }
+    none -> none
+  }
+}
+
+type BatchInfo {
+  id: String
+  name: String
+  total: Int
+  allow_failures: Bool
+  then_job: String
+  catch_job: String
+  finally_job: String
+}
+
+// Where a batch stands.
+type BatchStatus {
+  id: String
+  name: String
+  total: Int
+  pending: Int
+  failed: Int
+  done: Int
+  cancelled: Bool
+  finished: Bool
+  failed_ids: List[Int]
+
+  // From 0 to 100.
+  fn percent(self) -> Int {
+    if self.total == 0 {
+      return 100
+    }
+    (self.total - self.pending) * 100 / self.total
+  }
+}
+
+private fn encoded(j: Job?) -> String {
+  match j {
+    some(x) -> encode(x)
+    none -> ""
+  }
+}
+
+// Where batch `id` stands: none once it's forgotten (a week after).
+fn batch_status(s: Store, id: String) -> BatchStatus?! {
+  let c = need_coord(s, "a batch")?
+  let get = c.get
+  let raw = get("binx.batch:{id}")?
+  match raw {
+    none -> none
+    some(text) -> {
+      let found: BatchInfo? = json.decode(text)
+      let info = match found {
+        some(x) -> x
+        none -> return none
+      }
+      let pending = number_of(get("binx.batch:{id}:pending")?)
+      let failed = number_of(get("binx.batch:{id}:failed")?)
+      let cancelled = has_value(get("binx.batch:{id}:cancelled")?)
+      let finished = has_value(get("binx.batch:{id}:finished")?)
+      var ids: List[Int] = []
+      for t in (get("binx.batch:{id}:failed_ids")? ?? "").split(",") {
+        match t.to_int() {
+          some(n) -> ids.push(n)
+          none -> {}
+        }
+      }
+      BatchStatus(id, info.name, info.total, pending, failed, info.total - pending - failed,
+        cancelled, finished, ids)
+    }
+  }
+}
+
+// Its jobs that haven't started are skipped (done without running).
+fn cancel_batch(s: Store, id: String) -> ! {
+  let c = need_coord(s, "a batch")?
+  let set = c.set
+  set("binx.batch:{id}:cancelled", "1", BATCH_KEPT)
+}
+
+private fn number_of(v: String?) -> Int {
+  (v ?? "0").to_int() ?? 0
+}
+
+private fn has_value(v: String?) -> Bool {
+  match v {
+    some(_) -> true
+    none -> false
+  }
+}
+
+private fn batch_cancelled(s: Store, id: String) -> Bool {
+  match s.coord {
+    none -> false
+    some(c) -> {
+      let get = c.get
+      has_value(get("binx.batch:{id}:cancelled") catch _ { none })
+    }
+  }
+}
+
+// A job of batch `id` ended: done (`ok`), or failed for good.
+private fn batch_step(s: Store, id: String, job_id: Int, ok: Bool) -> ! {
+  let c = need_coord(s, "a batch")?
+  let get = c.get
+  let add = c.add
+  let set = c.set
+  let info = batch_info(get("binx.batch:{id}")?) ?? BatchInfo("", "", -1, false, "", "", "")
+  if info.total < 0 {
+    return
+  }
+
+  if not ok {
+    let failed = add("binx.batch:{id}:failed", 1, BATCH_KEPT)?
+    let before = get("binx.batch:{id}:failed_ids")? ?? ""
+    set("binx.batch:{id}:failed_ids", if before == "" { "{job_id}" } else { "{before},{job_id}" }, BATCH_KEPT)?
+    if failed == 1 and info.catch_job != "" {
+      push(s, decode(info.catch_job)?)?
+    }
+  }
+  let left = add("binx.batch:{id}:pending", -1, BATCH_KEPT)?
+  if left <= 0 {
+    batch_over(s, c, info)?
+  }
+}
+
+// Every job of the batch has ended: `then` if they all worked (or
+// failures are allowed), and `finally`.
+private fn batch_over(s: Store, c: Coord, info: BatchInfo) -> ! {
+  let id = info.id
+  let lock = c.lock
+  let get = c.get
+  let set = c.set
+  // Only once, even if two workers end the last jobs together.
+  if not lock("binx.batch:{id}:over", BATCH_KEPT)? {
+    return
+  }
+  let failed = number_of(get("binx.batch:{id}:failed")?)
+  set("binx.batch:{id}:finished", "1", BATCH_KEPT)?
+  if (failed == 0 or info.allow_failures) and info.then_job != "" {
+    push(s, decode(info.then_job)?)?
+  }
+  if info.finally_job != "" {
+    push(s, decode(info.finally_job)?)?
+  }
+}
+
+// ================================================================ workflows
+
+/*
+  Jobs with dependencies: each runs once all the ones it waits for are
+  done. Steps that don't wait for each other run at the same time.
+
+    queue.workflow()
+      .step("fetch", queue.job("fetch_orders", day), [])
+      .step("totals", queue.job("totals", day), ["fetch"])
+      .step("stock", queue.job("stock", day), ["fetch"])
+      .step("report", queue.job("send_report", day), ["totals", "stock"])
+      .dispatch(store)?
+
+  A step that fails for good stops the steps that wait for it (they're
+  never pushed); the others go on.
+*/
+type Workflow {
+  steps: List[Step]
+
+  fn step(self, name: String, j: Job, after: List[String]) -> Workflow {
+    var w = self
+    w.steps.push(Step(name, j, after))
+    w
+  }
+
+  // Pushes the steps that wait for nothing: the workflow's id.
+  fn dispatch(self, s: Store) -> String! {
+    let c = need_coord(s, "a workflow")?
+    var names: List[String] = []
+    for st in self.steps {
+      if listed(names, st.name) {
+        return Invalid("queue: two workflow steps are named `{st.name}`")
+      }
+      names.push(st.name)
+    }
+    for st in self.steps {
+      for a in st.after {
+        if not listed(names, a) {
+          return Invalid("queue: step `{st.name}` waits for `{a}`, which isn't a step")
+        }
+      }
+    }
+    if has_cycle(self.steps) {
+      return Invalid("queue: the workflow's steps wait for each other in a circle")
+    }
+
+    let id = crypto.random_bytes(8).hex()
+    let set = c.set
+    let add = c.add
+    var first: List[Job] = []
+    for st in self.steps {
+      var x = st.job
+      x.meta["workflow"] = id
+      x.meta["workflow_step"] = st.name
+      // Who waits for this step.
+      var waiting: List[String] = []
+      for other in self.steps {
+        if listed(other.after, st.name) {
+          waiting.push(other.name)
+        }
+      }
+      set("binx.wf:{id}:next:{st.name}", json.encode(waiting), BATCH_KEPT)?
+      if st.after.len() == 0 {
+        first.push(x)
+      } else {
+        add("binx.wf:{id}:wait:{st.name}", st.after.len(), BATCH_KEPT)?
+        set("binx.wf:{id}:job:{st.name}", encode(x), BATCH_KEPT)?
+      }
+    }
+    push_all(s, first)?
+    id
+  }
+}
+
+type Step {
+  name: String
+  job: Job
+  after: List[String]
+}
+
+fn workflow() -> Workflow {
+  Workflow([])
+}
+
+private fn has_cycle(steps: List[Step]) -> Bool {
+  // Removes steps whose dependencies are all removed; a circle is left over.
+  var left = steps
+  var gone: List[String] = []
+  var moved = true
+  while moved {
+    moved = false
+    var keep: List[Step] = []
+    for st in left {
+      var ready = true
+      for a in st.after {
+        if not listed(gone, a) {
+          ready = false
+        }
+      }
+      if ready {
+        gone.push(st.name)
+        moved = true
+      } else {
+        keep.push(st)
+      }
+    }
+    left = keep
+  }
+  left.len() > 0
+}
+
+// A step is done: the steps waiting only for it now are pushed.
+private fn workflow_step_done(s: Store, j: Job) -> ! {
+  let id = j.meta["workflow"] ?? ""
+  let name = j.meta["workflow_step"] ?? ""
+  if id == "" or name == "" {
+    return
+  }
+  let c = need_coord(s, "a workflow")?
+  let get = c.get
+  let add = c.add
+  let next_read: List[String]? = json.decode(get("binx.wf:{id}:next:{name}")? ?? "[]")
+  let next = next_read ?? []
+  for n in next {
+    if add("binx.wf:{id}:wait:{n}", -1, BATCH_KEPT)? == 0 {
+      let text = get("binx.wf:{id}:job:{n}")? ?? ""
+      if text != "" {
+        push(s, decode(text)?)?
+      }
+    }
+  }
+}
+
+// ================================================================ groups
+
+// A grouped job: added to its group's list; the first one pushes the job
+// that runs them all, `wait_ms` later, and the `max`th runs them now.
+private fn gather(s: Store, j: Job) -> Int! {
+  let c = need_coord(s, "a grouped job")?
+  let key = j.meta["group"] ?? ""
+  let wait = (j.meta["group_wait"] ?? "0").to_int() ?? 0
+  let max = (j.meta["group_max"] ?? "0").to_int() ?? 0
+  let append = c.append
+  let n = append("binx.group:{key}", j.payload, BATCH_KEPT)?
+
+  var flush = job(j.kind, key).on_queue(j.queue).with_priority(j.priority).tries(j.max_attempts)
+    .with_timeout(j.timeout_ms)
+  flush.meta["group_of"] = key
+  if n >= max and max > 0 {
+    // Full: runs now. A flush already waiting finds the list empty.
+    let push = s.push
+    let ids = push([flush])?
+    return ids[0]
+  }
+  if n == 1 {
+    let push = s.push
+    let ids = push([flush.delay(wait)])?
+    return ids[0]
+  }
+  0
+}
+
+// The payloads a group's job runs on, as a JSON list; none when another
+// job of the group took them first.
+private fn group_payload(s: Store, j: Job) -> String?! {
+  let key = j.meta["group_of"] ?? ""
+  let c = need_coord(s, "a grouped job")?
+  let take = c.take
+  let items = take("binx.group:{key}")?
+  if items.len() == 0 {
+    return none
+  }
+  json.encode(items)
+}
+
+// ================================================================ sequences
+
+// Whether a job in sequence may run now: every job of its key pushed
+// before it has ended.
+private fn sequence_turn(s: Store, j: Job) -> Bool! {
+  let key = j.meta["sequence"] ?? ""
+  if key == "" {
+    return true
+  }
+  let n = (j.meta["sequence_n"] ?? "0").to_int() ?? 0
+  let c = need_coord(s, "a job in sequence")?
+  let get = c.get
+  let done = number_of(get("binx.seq:{key}:done")?)
+  n <= done + 1
+}
+
+// A job of a sequence ended for good: the next may go. Once per job.
+private fn sequence_moves_on(s: Store, meta: Map[String, String]) {
+  let key = meta["sequence"] ?? ""
+  if key == "" {
+    return
+  }
+  match s.coord {
+    none -> {}
+    some(c) -> {
+      let add = c.add
+      add("binx.seq:{key}:done", 1, 0) catch _ {}
+    }
+  }
 }
 
 // ================================================================ workers
@@ -295,10 +2938,48 @@ type Handler {
   run: fn(Job) -> !
 }
 
-// A queue a worker serves, and how many of its jobs run at once.
+// Queues a worker serves together, in order (the first is emptied first),
+// and how many of their jobs run at once.
 type Served {
-  name: String
+  names: List[String]
   concurrency: Int
+}
+
+// Code around every job (`kind` ""), or the jobs of one kind: Laravel's
+// job middleware. It calls `next(j)` to run the job, or doesn't.
+type Around {
+  kind: String
+  f: fn(Job, fn(Job) -> !) -> !
+}
+
+/*
+  A limit on one kind of job, for every worker together:
+
+    "rate"     at most n started per window of per_ms
+    "at_most"  at most n running at once
+    "errors"   after n failures in a window of per_ms, wait for the
+               window to end before trying more (a service that's down
+               isn't hammered)
+*/
+type Limit {
+  kind: String
+  how: String
+  n: Int
+  per_ms: Int
+}
+
+/*
+  Something that happened to a job, for `on_event`: metrics, logs, alerts.
+
+    what   "done", "failed" (tried again later), "dead", "cancelled",
+           "released", "snoozed" or "skipped"
+    ms     how long the attempt ran
+*/
+type Event {
+  what: String
+  job: Job
+  error: String
+  ms: Int
 }
 
 // A job pushed by the worker on a schedule.
@@ -308,17 +2989,20 @@ type Scheduled {
 }
 
 type Worker {
-  url: String
+  store: Store
+  id: String
   handlers: List[Handler]
   queues: List[Served]
   schedules: List[Scheduled]
   zone: time.Zone
   poll_ms: Int
   keep_done_ms: Int
-  connections: Int
+  arounds: List[Around]
+  limits: List[Limit]
+  listeners: List[fn(Event)]
 
-  // Runs `f` for jobs of this kind. A job whose kind has no handler
-  // fails, and is tried again: a newer worker may know it.
+  // Runs `f` for jobs of this kind. A job whose kind has no handler fails,
+  // and is tried again: a newer worker may know it.
   fn handle(self, kind: String, f: fn(Job) -> !) -> Worker {
     var w = self
     w.handlers.push(Handler(kind, f))
@@ -329,13 +3013,66 @@ type Worker {
   // Without any, a worker serves "default", 10 at once.
   fn serve(self, name: String, concurrency: Int) -> Worker {
     var w = self
-    w.queues.push(Served(name, concurrency))
+    w.queues.push(Served([name], concurrency))
     w
   }
 
-  // Pushes `j` on this cron schedule ("*/5 * * * *": every 5 minutes),
-  // in UTC unless `in_zone` says otherwise. Several workers can have the
-  // same schedule: each time is pushed once.
+  // Serves these queues with `concurrency` places between them, the first
+  // before the next: `["high", "default", "low"]` runs "low" only when the
+  // others are empty (Laravel's `--queue=high,default,low`).
+  fn serve_in_order(self, names: List[String], concurrency: Int) -> Worker {
+    var w = self
+    w.queues.push(Served(names, concurrency))
+    w
+  }
+
+  // Wraps every job: `f(j, next)` runs before and after `next(j)`.
+  fn around(self, f: fn(Job, fn(Job) -> !) -> !) -> Worker {
+    var w = self
+    w.arounds.push(Around("", f))
+    w
+  }
+
+  // Wraps the jobs of one kind.
+  fn around_kind(self, kind: String, f: fn(Job, fn(Job) -> !) -> !) -> Worker {
+    var w = self
+    w.arounds.push(Around(kind, f))
+    w
+  }
+
+  // At most `n` jobs of `kind` start per `per_ms`, across every worker;
+  // the others wait their turn (without using a try).
+  fn limit(self, kind: String, n: Int, per_ms: Int) -> Worker {
+    var w = self
+    w.limits.push(Limit(kind, "rate", n, per_ms))
+    w
+  }
+
+  // At most `n` jobs of `kind` run at once, across every worker.
+  fn at_most(self, kind: String, n: Int) -> Worker {
+    var w = self
+    w.limits.push(Limit(kind, "at_most", n, 0))
+    w
+  }
+
+  // After `n` failures of `kind` within `per_ms`, its jobs wait until that
+  // time has passed (Laravel's ThrottlesExceptions).
+  fn throttle_errors(self, kind: String, n: Int, per_ms: Int) -> Worker {
+    var w = self
+    w.limits.push(Limit(kind, "errors", n, per_ms))
+    w
+  }
+
+  // Calls `f` for every job that ends an attempt: see Event.
+  fn on_event(self, f: fn(Event)) -> Worker {
+    var w = self
+    w.listeners.push(f)
+    w
+  }
+
+  // Pushes `j` on this cron schedule ("*/5 * * * *": every 5 minutes), in
+  // UTC unless `in_zone` says otherwise. Several workers can have the same
+  // schedule: each time is pushed once.
   fn every(self, cron: String, j: Job) -> Worker! {
     let rule = parse_cron(cron)?
     var w = self
@@ -350,8 +3087,8 @@ type Worker {
     w
   }
 
-  // How often to look for jobs without being told (jobs that become due,
-  // a missed notification): 1000 ms by default.
+  // How often to look for jobs without being told (jobs that become due, a
+  // store that can't tell): 1000 ms by default.
   fn poll_every(self, ms: Int) -> Worker {
     var w = self
     w.poll_ms = ms
@@ -369,89 +3106,174 @@ type Worker {
   // Starts working, in processes of its own; `running.stop()` ends them.
   fn start(self) -> Running! {
     let w = self.checked()?
-    let db = postgres.pool(w.url, w.connections)?
-    install(db)?
-    let notes = postgres.listen(w.url, ["binx_jobs"])?
-
-    var wakes: List[Channel[Int]] = []
-    var procs: List[Process] = []
+    var names: List[String] = []
     for q in w.queues {
+      for n in q.names {
+        names.push(n)
+      }
+    }
+    let wake_fn = w.store.wake
+    let wake = wake_fn(names)?
+
+    var procs: List[Process] = []
+    var quits: List[Channel[Int]] = []
+    var wakes: List[Channel[Int]] = []
+    for q in w.queues {
+      let quit: Channel[Int] = channel(1)
       // Room for many pushes at once; the fetcher takes them all.
-      let wake: Channel[Int] = channel(256)
-      wakes.push(wake)
-      procs.push(spawn fetch(w, db, q, wake))
+      let ping: Channel[Int] = channel(256)
+      quits.push(quit)
+      wakes.push(ping)
+      procs.push(spawn fetch(w, q, ping, quit))
     }
-    procs.push(spawn forward(notes.notes, w.queues, wakes))
-    procs.push(spawn housekeeping(w, db))
+    var helpers: List[Process] = []
+    match wake {
+      some(wk) -> helpers.push(spawn forward(wk.ch, w.queues, wakes))
+      none -> {}
+    }
+    helpers.push(spawn housekeeping(w))
+    helpers.push(spawn keep_progress(w.store, w.id))
     for s in w.schedules {
-      procs.push(spawn schedule(w, db, s))
+      helpers.push(spawn schedule(w, s))
     }
-    Running(procs, notes)
+    Running(procs, helpers, quits, wake)
   }
 
-  // Works until the program ends. The worker's processes are linked to
-  // the one that calls `run`: stopping it stops them, and a crash in them
-  // stops it (so a supervisor around `run` can start it again).
+  // Works until the program ends. The worker's processes are linked to the
+  // one that calls `run`: stopping it stops them, and a crash in them stops
+  // it (so a supervisor around `run` can start it again).
   fn run(self) -> ! {
     let r = self.start()?
-    for p in r.procs {
+    for p in r.fetchers {
+      process.link(p)
+    }
+    for p in r.helpers {
       process.link(p)
     }
     r.wait()
+  }
+
+  // Runs every job that's due, here, until none is left, then gives how
+  // many ran: for tests and scripts (Oban's drain_queue). Schedules don't
+  // run; jobs pushed by the jobs (a chain's next) do.
+  fn drain(self) -> Int! {
+    let w = self.checked()?
+    let claim = w.store.claim
+    var ran = 0
+    var more = true
+    while more {
+      more = false
+      for q in w.queues {
+        for name in q.names {
+          if paused(w.store, name)? {
+            continue
+          }
+          for j in claim(name, q.concurrency)? {
+            let done: Channel[Int] = channel(1)
+            attempt(w, j, done)
+            ran += 1
+            more = true
+          }
+        }
+      }
+    }
+    ran
   }
 
   // The worker as it will run: a queue to serve, and limits that make sense.
   private fn checked(self) -> Worker! {
     var w = self
     if w.queues.len() == 0 {
-      w.queues.push(Served("default", 10))
+      w.queues.push(Served(["default"], 10))
     }
-    var connections = 2
     for q in w.queues {
       if q.concurrency < 1 {
-        return Invalid("queue: `{q.name}` needs at least 1 job at a time, got {q.concurrency}")
+        return Invalid("queue: `{q.names.join(",")}` needs at least 1 job at a time, got {q.concurrency}")
       }
-      connections += 1
+      if q.names.len() == 0 {
+        return Invalid("queue: serve_in_order needs at least one queue")
+      }
     }
     if w.poll_ms < 10 {
       return Invalid("queue: poll at most every 10 ms, got {w.poll_ms}")
     }
-    w.connections = connections
+    for l in w.limits {
+      if l.n < 1 {
+        return Invalid("queue: a limit on `{l.kind}` needs at least 1, got {l.n}")
+      }
+      if l.how != "at_most" and l.per_ms < 1 {
+        return Invalid("queue: a limit on `{l.kind}` needs a time of at least 1 ms, got {l.per_ms}")
+      }
+      need_coord(w.store, "a limit on `{l.kind}`")?
+    }
     w
   }
 }
 
-// A worker for the database at `url`.
-fn worker(url: String) -> Worker {
-  Worker(url, [], [], [], time.utc_zone(), 1000, 86_400_000, 0)
+// A worker for the jobs of `s`.
+fn worker(s: Store) -> Worker {
+  Worker(s, crypto.random_bytes(8).hex(), [], [], [], time.utc_zone(), 1000, 86_400_000, [], [], [])
 }
 
 // A started worker.
 type Running {
-  procs: List[Process]
-  listener: postgres.Listener
+  fetchers: List[Process]
+  helpers: List[Process]
+  quits: List[Channel[Int]]
+  wake: Wake?
 
   // Waits until the worker has stopped.
   fn wait(self) {
-    for p in self.procs {
+    for p in self.fetchers {
       p.wait()
     }
   }
 
-  // Stops taking jobs; the ones running are stopped too, and run again
-  // later by any worker.
+  // Stops now: jobs that were running are stopped too, and run again later
+  // by any worker (after their time limit and a minute).
   fn stop(self) {
-    self.listener.stop()
-    for p in self.procs {
+    self.stop_helpers()
+    for p in self.fetchers {
+      p.stop_with("the worker stopped")
+    }
+  }
+
+  // Stops taking jobs, lets the running ones finish (up to `ms`), then
+  // stops: what a deploy wants (Laravel's `queue:restart`).
+  fn stop_gracefully(self, ms: Int) {
+    self.stop_helpers()
+    for q in self.quits {
+      q.send(ms)
+    }
+    // Each fetcher ends once its jobs are done or the time is up; one stuck
+    // on its store is stopped.
+    let until = time.now_ms() + ms + 1000
+    for p in self.fetchers {
+      let left = until - time.now_ms()
+      let _ = p.wait_within(if left > 0 { left } else { 0 })
+      p.stop_with("the worker stopped")
+    }
+  }
+
+  private fn stop_helpers(self) {
+    match self.wake {
+      some(wk) -> {
+        let stop = wk.stop
+        stop()
+      }
+      none -> {}
+    }
+    for p in self.helpers {
       p.stop_with("the worker stopped")
     }
   }
 }
 
-// One queue: takes ready jobs, up to its concurrency, and runs each in a
-// process of its own.
-private fn fetch(w: Worker, db: postgres.Conn, q: Served, wake: Channel[Int]) {
+// One set of queues: takes ready jobs, up to its concurrency, and runs each
+// in a process of its own.
+private fn fetch(w: Worker, q: Served, wake: Channel[Int], quit: Channel[Int]) {
   let done: Channel[Int] = channel(q.concurrency)
+  let claim = w.store.claim
   var busy = 0
 
   while true {
@@ -460,34 +3282,62 @@ private fn fetch(w: Worker, db: postgres.Conn, q: Served, wake: Channel[Int]) {
       busy -= 1
     }
 
-    let room = q.concurrency - busy
+    // Asked to stop: no more jobs; the running ones get until the end.
+    match quit.receive_within(0) {
+      some(ms) -> {
+        let until = time.now_ms() + ms
+        while busy > 0 and time.now_ms() < until {
+          if got_one(done, 50) {
+            busy -= 1
+          }
+        }
+        return
+      }
+      none -> {}
+    }
+
+    var room = q.concurrency - busy
     var got = 0
-    if room > 0 {
-      match claim(db, q.name, room) {
+    var failed = false
+    for name in q.names {
+      if room <= 0 {
+        break
+      }
+      let stopped = paused(w.store, name) catch _ { false }
+      if stopped {
+        continue
+      }
+      match claim(name, room) {
         ok(jobs) -> for j in jobs {
           busy += 1
           got += 1
-          spawn attempt(w, db, j, done)
+          room -= 1
+          spawn attempt(w, j, done)
         }
-        err(_) -> time.sleep(w.poll_ms)
+        err(e) -> {
+          print("queue: couldn't take jobs from `{name}`: {e.message}")
+          failed = true
+        }
       }
     }
 
     // Took all it could: there may be more. Otherwise wait for a push, a
     // place to free up, or the next look.
-    if got == 0 or got < room {
+    if failed {
+      time.sleep(w.poll_ms)
+    } else if room > 0 or got == 0 {
       if got_one(done, 0) {
         busy -= 1
       } else {
-        wait_for(wake, done, w.poll_ms, busy)
+        wait_for(wake, done, quit, w.poll_ms, busy)
       }
     }
   }
 }
 
-// Waits for a notification or a finished job, at most `ms`; a finished
-// one is put back for the loop to count.
-private fn wait_for(wake: Channel[Int], done: Channel[Int], ms: Int, busy: Int) {
+// Waits for a push, a finished job or a stop, at most `ms`; a finished one
+// or a stop is put back for the loop.
+private fn wait_for(wake: Channel[Int], done: Channel[Int], quit: Channel[Int], ms: Int, busy: Int) {
   let until = time.now_ms() + ms
   while time.now_ms() < until {
     if got_one(wake, 0) {
@@ -499,6 +3349,13 @@ private fn wait_for(wake: Channel[Int], done: Channel[Int], ms: Int, busy: Int) 
     if busy > 0 and got_one(done, 0) {
       done.send(1)
       return
+    }
+    match quit.receive_within(0) {
+      some(n) -> {
+        quit.send(n)
+        return
+      }
+      none -> {}
     }
     if got_one(wake, 20) {
       return
@@ -514,152 +3371,12 @@ private fn got_one(ch: Channel[Int], ms: Int) -> Bool {
   }
 }
 
-// Ready jobs of queue `name`, at most `n`, marked running.
-private fn claim(db: postgres.Conn, name: String, n: Int) -> List[Job]! {
-  // The update gives its rows in no order: sorted again after.
-  let rows = db.query(
-    """
-    with taken as (
-      update binx_jobs
-      set state = 'running', attempt = attempt + 1, started_at = now()
-      where id in (
-        select id from binx_jobs
-        where queue = $1 and state = 'ready' and run_at <= now()
-        order by priority, run_at, id
-        limit $2::int
-        for update skip locked
-      )
-      returning id, queue, kind, payload, priority, run_at, attempt, max_attempts,
-        timeout_ms, unique_key, trace
-    )
-    select * from taken order by priority, run_at, id
-    """,
-    [name, "{n}"],
-  )?
-  var jobs: List[Job] = []
-  for r in rows {
-    jobs.push(Job(r.int("id") ?? 0, r.string("kind") ?? "", r.string("payload") ?? "",
-      r.string("queue") ?? "", r.int("priority") ?? 0, r.int("attempt") ?? 1,
-      r.int("max_attempts") ?? 1, r.int("timeout_ms") ?? 900_000, 0, 0,
-      r.string("unique_key"), r.string("trace") ?? ""))
-  }
-  jobs
-}
-
-// Runs one job, in its own process with its time limit, and records how
-// it went.
-private fn attempt(w: Worker, db: postgres.Conn, j: Job, done: Channel[Int]) {
-  let result: Channel[String] = channel(1)
-  let p = spawn run_handler(w.handlers, j, result)
-
-  let outcome = match p.wait_within(j.timeout_ms) {
-    none -> {
-      p.stop_with("timed out")
-      "failed:timed out after {j.timeout_ms} ms"
-    }
-    some(exit) -> match exit {
-      Finished -> result.receive_within(0) ?? "failed:the handler ended without an answer"
-      Crashed(message) -> "failed:crashed: {message}"
-      Stopped(reason) -> "failed:stopped: {reason}"
-    }
-  }
-
-  record(db, j, outcome) catch e {
-    // The database is gone: the job stays running, and is rescued later.
-    print("queue: couldn't record job {j.id}: {e.message}")
-  }
-  done.send(1)
-}
-
-// The handler, with the trace of the request that pushed the job.
-private fn run_handler(handlers: List[Handler], j: Job, result: Channel[String]) {
-  let parts = j.trace.split("/")
-  if parts.len() == 3 {
-    process.put("observe.trace", parts[0])
-    process.put("observe.span", parts[1])
-    process.put("observe.sampled", parts[2])
-  }
-
-  for h in handlers {
-    if h.kind == j.kind {
-      let run = h.run
-      match run(j) {
-        ok -> result.send("ok")
-        err(e) -> match e.kind {
-          // The input itself is wrong: no later try can fix it.
-          Invalid -> result.send("cancelled:{e.message}")
-          _ -> result.send("failed:{e.message}")
-        }
-      }
-      return
-    }
-  }
-  result.send("failed:no handler for `{j.kind}` in this worker")
-}
-
-// Saves how the attempt went: done, cancelled, tried again later, or dead.
-private fn record(db: postgres.Conn, j: Job, outcome: String) -> ! {
-  if outcome == "ok" {
-    db.exec(
-      """
-      update binx_jobs set state = 'done', finished_at = now(), last_error = null
-      where id = $1::bigint and state = 'running'
-      """,
-      ["{j.id}"],
-    )?
-    return
-  }
-
-  let cut = outcome.find(":") ?? 0
-  let how = outcome.slice(0, cut)
-  let message = outcome.slice(cut + 1, outcome.len())
-
-  // Cancelled and dead jobs are finished; any other failure waits.
-  var state = "ready"
-  if how == "cancelled" {
-    state = "cancelled"
-  } else if j.attempt >= j.max_attempts {
-    state = "dead"
-  }
-
-  if state != "ready" {
-    db.exec(
-      """
-      update binx_jobs set state = $3, finished_at = now(), last_error = $2
-      where id = $1::bigint and state = 'running'
-      """,
-      ["{j.id}", message, state],
-    )?
-    return
-  }
-
-  db.exec(
-    """
-    update binx_jobs set state = 'ready', last_error = $2,
-      run_at = now() + $3::bigint * interval '1 millisecond'
-    where id = $1::bigint and state = 'running'
-    """,
-    ["{j.id}", message, "{backoff(j.attempt)}"],
-  )?
-}
-
-// How long to wait before try `attempt + 1`: 15 s plus attempt⁴ s (as
-// Oban and Sidekiq do), plus up to a tenth more at random so jobs that
-// failed together don't all come back together.
-private fn backoff(attempt: Int) -> Int {
-  let a = if attempt > 20 { 20 } else { attempt }
-  let ms = (15 + a * a * a * a) * 1000
-  let r = crypto.random_bytes(2)
-  let spread = r.byte(0) * 256 + r.byte(1)
-  ms + ms / 10 * spread / 65535
-}
-
-// Notifications to the queue they're about.
-private fn forward(notes: Channel[postgres.Notification], queues: List[Served], wakes: List[Channel[Int]]) {
-  for n in notes {
+// Pushes to the set of queues they're about.
+private fn forward(names: Channel[String], queues: List[Served], wakes: List[Channel[Int]]) {
+  for n in names {
     var i = 0
     while i < queues.len() {
-      if queues[i].name == n.payload {
+      if listed(queues[i].names, n) {
         wakes[i].send(1)
       }
       i += 1
@@ -667,75 +3384,426 @@ private fn forward(notes: Channel[postgres.Notification], queues: List[Served], 
   }
 }
 
-// Every minute: jobs whose worker stopped answering are tried again (or
-// set aside), and old done jobs are removed.
-private fn housekeeping(w: Worker, db: postgres.Conn) {
+// Every minute: jobs whose worker stopped answering are tried again (or set
+// aside), and old done jobs are removed.
+private fn housekeeping(w: Worker) {
+  let rescue = w.store.rescue
+  let prune = w.store.prune
   while true {
-    rescue(db) catch e {
+    rescue(60_000) catch e {
       print("queue: couldn't rescue stuck jobs: {e.message}")
     }
-    prune(db, w.keep_done_ms) catch e {
+    prune(w.keep_done_ms) catch e {
       print("queue: couldn't remove old jobs: {e.message}")
     }
     time.sleep(60_000)
   }
 }
 
-// Running jobs past their time limit and a minute more: their worker
-// stopped (a crash, a deploy). Gives how many.
-private fn rescue(db: postgres.Conn) -> Int! {
-  db.exec(
-    """
-    update binx_jobs set
-      state = case when attempt >= max_attempts then 'dead' else 'ready' end,
-      finished_at = case when attempt >= max_attempts then now() end,
-      last_error = 'its worker stopped while running it'
-    where state = 'running'
-      and started_at < now() - (timeout_ms + 60000) * interval '1 millisecond'
-    """,
-    [],
-  )
+// Progress sent by handlers (queue.progress), to the store.
+private fn keep_progress(s: Store, id: String) {
+  let ch: Channel[Progress] = channel_named("binx.queue.progress.{id}")
+  let touch = s.touch
+  for p in ch {
+    touch(p.id, p.text) catch _ {}
+  }
 }
 
-// Done and cancelled jobs older than `ms`. Gives how many.
-private fn prune(db: postgres.Conn, ms: Int) -> Int! {
-  db.exec(
-    """
-    delete from binx_jobs
-    where state in ('done', 'cancelled')
-      and finished_at < now() - $1::bigint * interval '1 millisecond'
-    """,
-    ["{ms}"],
-  )
+// ---------------------------------------------------------------- one attempt
+
+// How a handler ended.
+type Outcome {
+  how: String        // ok, failed, release, snooze, dead, cancel
+  message: String
+  ms: Int
+  result: String
 }
+
+// Runs one job, in its own process with its time limit, and records how it
+// went; then what follows (a chain's next job, a batch's counts...).
+private fn attempt(w: Worker, j: Job, done: Channel[Int]) {
+  let started = time.now_ms()
+  var job = j
+  var held: List[String] = []
+
+  // Before it runs: may it?
+  let skip = before_run(w, job, held) catch e { Before(Outcome("snooze", e.message, 1000, ""), held, job) }
+  var outcome = skip.outcome
+  held = skip.held
+  job = skip.job
+
+  if outcome.how == "" {
+    let result: Channel[Outcome] = channel(1)
+    let p = spawn run_handler(w, job, result)
+    outcome = match p.wait_within(job.timeout_ms) {
+      none -> {
+        p.stop_with("timed out")
+        if job.fail_on_timeout {
+          Outcome("dead", "timed out after {job.timeout_ms} ms", 0, "")
+        } else {
+          Outcome("failed", "timed out after {job.timeout_ms} ms", 0, "")
+        }
+      }
+      some(exit) -> match exit {
+        Finished -> result.receive_within(0) ?? Outcome("failed", "the handler ended without an answer", 0, "")
+        Crashed(message) -> Outcome("failed", "crashed: {message}", 0, "")
+        Stopped(reason) -> Outcome("failed", "stopped: {reason}", 0, "")
+      }
+    }
+  }
+
+  // Locks it held (at_most places, without_overlapping) go back.
+  match w.store.coord {
+    some(c) -> {
+      let unlock = c.unlock
+      for key in held {
+        unlock(key) catch _ {}
+      }
+    }
+    none -> {}
+  }
+
+  let f = finish_of(w, job, outcome)
+  let finish = w.store.finish
+  match finish(job, f) {
+    ok -> after_finish(w, job, f, outcome)
+    // The store is gone: the job stays running, and is rescued later.
+    err(e) -> print("queue: couldn't record job {job.id}: {e.message}")
+  }
+
+  let ms = time.now_ms() - started
+  tell(w, Event(event_of(outcome, f), job, f.error, ms))
+  done.send(1)
+}
+
+type Before {
+  outcome: Outcome
+  held: List[String]
+  job: Job
+}
+
+// Checks done before a job runs: its batch cancelled, its turn in a
+// sequence, its group, the limits. An outcome when it shouldn't run now.
+private fn before_run(w: Worker, j: Job, held: List[String]) -> Before! {
+  var job = j
+  var locks = held
+  let none_yet = Outcome("", "", 0, "")
+
+  let batch = j.meta["batch"] ?? ""
+  if batch != "" and batch_cancelled(w.store, batch) {
+    return Before(Outcome("skip", "", 0, ""), locks, job)
+  }
+
+  if not sequence_turn(w.store, j)? {
+    return Before(Outcome("snooze", "waiting for the job before it in its sequence", 500, ""), locks, job)
+  }
+
+  if j.meta.has("group_of") {
+    match group_payload(w.store, j)? {
+      some(p) -> job.payload = p
+      none -> return Before(Outcome("skip", "", 0, ""), locks, job)
+    }
+  }
+
+  let overlap = j.meta["overlap"] ?? ""
+  if overlap != "" {
+    let c = need_coord(w.store, "without_overlapping")?
+    let lock = c.lock
+    if not lock("binx.overlap:{overlap}", j.timeout_ms + 60_000)? {
+      return Before(Outcome("snooze", "another job of `{overlap}` is running", 1000, ""), locks, job)
+    }
+    locks.push("binx.overlap:{overlap}")
+  }
+
+  for l in w.limits {
+    if l.kind != j.kind {
+      continue
+    }
+    let c = need_coord(w.store, "a limit")?
+    let now = time.now().unix_ms()
+    if l.how == "rate" {
+      let window = now / l.per_ms
+      let add = c.add
+      if add("binx.rate:{l.kind}:{window}", 1, l.per_ms * 2)? > l.n {
+        let wait = (window + 1) * l.per_ms - now
+        return Before(Outcome("snooze", "over its limit of {l.n} per {l.per_ms} ms", wait, ""), locks, job)
+      }
+    } else if l.how == "errors" {
+      let get = c.get
+      if number_of(get("binx.errors:{l.kind}")?) >= l.n {
+        return Before(Outcome("snooze", "too many failures of `{l.kind}` lately", l.per_ms, ""), locks, job)
+      }
+    } else {
+      let lock = c.lock
+      var place = ""
+      for i in 0..l.n {
+        if place == "" and lock("binx.running:{l.kind}:{i}", j.timeout_ms + 60_000)? {
+          place = "binx.running:{l.kind}:{i}"
+        }
+      }
+      if place == "" {
+        return Before(Outcome("snooze", "{l.n} of `{l.kind}` already running", 1000, ""), locks, job)
+      }
+      locks.push(place)
+    }
+  }
+  Before(none_yet, locks, job)
+}
+
+// The handler, with the trace of the request that pushed the job, inside
+// the worker's `around`s.
+private fn run_handler(w: Worker, j: Job, out: Channel[Outcome]) {
+  process.put("binx.queue.worker", w.id)
+  process.remove("binx.queue.result")
+  let parts = j.trace.split("/")
+  if parts.len() == 3 {
+    process.put("observe.trace", parts[0])
+    process.put("observe.span", parts[1])
+    process.put("observe.sampled", parts[2])
+  }
+
+  var run: fn(Job) -> ! = fn(x: Job) -> ! { NotFound("no handler for `{x.kind}` in this worker") }
+  for h in w.handlers {
+    if h.kind == j.kind {
+      run = h.run
+    }
+  }
+  // The last `around` added runs innermost.
+  var i = w.arounds.len() - 1
+  while i >= 0 {
+    let a = w.arounds[i]
+    if a.kind == "" or a.kind == j.kind {
+      let inner = run
+      let f = a.f
+      run = fn(x: Job) -> ! { f(x, inner) }
+    }
+    i -= 1
+  }
+
+  let result = process.get("binx.queue.result") ?? ""
+  match run(j) {
+    ok -> out.send(Outcome("ok", "", 0, process.get("binx.queue.result") ?? result))
+    err(e) -> out.send(outcome_of(e))
+  }
+}
+
+private fn outcome_of(e: Error) -> Outcome {
+  let control = e.fields["binx.queue"] ?? ""
+  let ms = (e.fields["ms"] ?? "0").to_int() ?? 0
+  if control == "release" {
+    return Outcome("release", e.message, ms, "")
+  }
+  if control == "snooze" {
+    return Outcome("snooze", e.message, ms, "")
+  }
+  if control == "dead" {
+    return Outcome("dead", e.message, 0, "")
+  }
+  if control == "cancel" {
+    return Outcome("cancel", e.message, 0, "")
+  }
+  match e.kind {
+    // The input itself is wrong: no later try can fix it.
+    Invalid -> Outcome("cancel", e.message, 0, "")
+    _ -> Outcome("failed", e.message, 0, "")
+  }
+}
+
+// What the store records for this outcome.
+private fn finish_of(w: Worker, j: Job, o: Outcome) -> Finish {
+  let errors = j.exceptions
+  if o.how == "ok" or o.how == "skip" {
+    return Finish("done", "", 0, true, errors, o.result)
+  }
+  if o.how == "cancel" {
+    return Finish("cancelled", o.message, 0, true, errors, "")
+  }
+  if o.how == "dead" {
+    return Finish("dead", o.message, 0, true, errors + 1, "")
+  }
+  if o.how == "snooze" {
+    return Finish("ready", o.message, o.ms, false, errors, "")
+  }
+  if o.how == "release" {
+    if j.attempt >= j.max_attempts {
+      return Finish("dead", "released after its last try", 0, true, errors, "")
+    }
+    return Finish("ready", o.message, o.ms, true, errors, "")
+  }
+
+  // A real failure.
+  let now = time.now().unix_ms()
+  let more = errors + 1
+  let out_of_tries = j.attempt >= j.max_attempts
+  let too_many_errors = j.max_exceptions > 0 and more >= j.max_exceptions
+  let too_late = j.retry_until_ms > 0 and now >= j.retry_until_ms
+  if out_of_tries or too_many_errors or too_late {
+    return Finish("dead", o.message, 0, true, more, "")
+  }
+  Finish("ready", o.message, wait_before(j), true, more, "")
+}
+
+// How long to wait before the next try: the job's own backoff, or 15 s
+// plus attempt⁴ s (as Oban and Sidekiq do), plus up to a tenth more at
+// random so jobs that failed together don't all come back together.
+fn wait_before(j: Job) -> Int {
+  if j.backoff_ms.len() > 0 {
+    let i = if j.attempt - 1 < j.backoff_ms.len() { j.attempt - 1 } else { j.backoff_ms.len() - 1 }
+    return j.backoff_ms[if i < 0 { 0 } else { i }]
+  }
+  let a = if j.attempt > 20 { 20 } else { j.attempt }
+  let ms = (15 + a * a * a * a) * 1000
+  let r = crypto.random_bytes(2)
+  let spread = r.byte(0) * 256 + r.byte(1)
+  ms + ms / 10 * spread / 65535
+}
+
+private fn event_of(o: Outcome, f: Finish) -> String {
+  if o.how == "skip" {
+    return "skipped"
+  }
+  if o.how == "snooze" {
+    return "snoozed"
+  }
+  if o.how == "release" and f.state == "ready" {
+    return "released"
+  }
+  if f.state == "ready" {
+    return "failed"
+  }
+  f.state
+}
+
+// What follows an attempt: failures counted for `throttle_errors`, and
+// for a job that ended for good, its chain, batch, workflow and sequence.
+private fn after_finish(w: Worker, j: Job, f: Finish, o: Outcome) {
+  if o.how == "failed" or o.how == "dead" {
+    for l in w.limits {
+      if l.kind == j.kind and l.how == "errors" {
+        match w.store.coord {
+          some(c) -> {
+            let add = c.add
+            add("binx.errors:{l.kind}", 1, l.per_ms) catch _ {}
+          }
+          none -> {}
+        }
+      }
+    }
+  }
+  if f.state == "ready" {
+    return
+  }
+
+  follow_up(w.store, j, f.state == "done") catch e {
+    print("queue: job {j.id} ended, but what follows it couldn't be pushed: {e.message}")
+  }
+}
+
+private fn follow_up(s: Store, j: Job, worked: Bool) -> ! {
+  if j.meta.has("sequence") {
+    sequence_moves_on(s, j.meta)
+  }
+  if worked {
+    match next_in_chain(j) {
+      some(next) -> {
+        push(s, next)?
+        // The batch or workflow waits for the end of the chain.
+        return
+      }
+      none -> {}
+    }
+    workflow_step_done(s, j)?
+  } else {
+    let failure = j.meta["chain_failure"] ?? ""
+    if failure != "" {
+      push(s, decode(failure)?)?
+    }
+  }
+  let batch = j.meta["batch"] ?? ""
+  if batch != "" {
+    batch_step(s, batch, j.id, worked)?
+  }
+}
+
+private fn tell(w: Worker, e: Event) {
+  for f in w.listeners {
+    f(e)
+  }
+}
+
+// ================================================================ schedules
 
 // One schedule: at each minute it matches, pushes its job once, whatever
 // the number of workers.
-private fn schedule(w: Worker, db: postgres.Conn, s: Scheduled) {
+private fn schedule(w: Worker, s: Scheduled) {
   var last = 0
   while true {
     let now = time.now()
-    last = tick(db, s, now, w.zone, last)
+    last = tick(w.store, s, now, w.zone, last)
     // Wakes just after the next minute starts.
     time.sleep(60_000 - now.unix_ms() % 60_000 + 50)
   }
 }
 
-// At `now`: pushes the job if this minute matches and wasn't done yet.
-// The minute is in the job's unique key, so other workers pushing the
-// same minute add nothing. Gives the minute handled.
-private fn tick(db: postgres.Conn, s: Scheduled, now: time.Time, zone: time.Zone, last: Int) -> Int {
+// At `now`: pushes the job if this minute matches and wasn't done yet. The
+// minute is in the job's unique key, so other workers pushing the same
+// minute add nothing (Laravel's onOneServer). Gives the minute handled.
+fn tick(s: Store, sc: Scheduled, now: time.Time, zone: time.Zone, last: Int) -> Int {
   let minute = now.unix() / 60
-  if minute == last or not s.rule.matches(now.in_zone(zone)) {
+  if minute == last or not sc.rule.matches(now.in_zone(zone)) {
     return last
   }
-  let j = s.job.unique_by("cron:{s.job.kind}:{s.job.queue}:{minute}")
-  push(db, j) catch e {
-    print("queue: couldn't push the scheduled `{s.job.kind}`: {e.message}")
+  let j = sc.job.unique_for("binx.cron:{sc.job.kind}:{sc.job.queue}:{minute}", 86_400_000)
+  push(s, j) catch e {
+    print("queue: couldn't push the scheduled `{sc.job.kind}`: {e.message}")
   }
   minute
 }
 
+// Rules for `every`, for those who don't read cron:
+//
+//   queue.every_minutes(5)        "*/5 * * * *"
+//   queue.hourly_at(15)           "15 * * * *"
+//   queue.daily_at("02:30")       "30 2 * * *"
+//   queue.weekdays_at("09:00")    "0 9 * * 1-5"
+//   queue.weekly_on(1, "08:00")   "0 8 * * 1"    (0 Sunday ... 6 Saturday)
+//   queue.monthly_on(1, "00:00")  "0 0 1 * *"
+fn every_minutes(n: Int) -> String {
+  "*/{n} * * * *"
+}
+
+fn hourly_at(minute: Int) -> String {
+  "{minute} * * * *"
+}
+
+fn daily_at(hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} * * *"
+}
+
+fn weekdays_at(hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} * * 1-5"
+}
+
+fn weekly_on(weekday: Int, hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} * * {weekday}"
+}
+
+fn monthly_on(day: Int, hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} {day} * *"
+}
+
+// "02:30" as [2, 30]; a wrong time gives [-1, -1], which `every` refuses.
+private fn clock(hh_mm: String) -> List[Int] {
+  let parts = hh_mm.split(":")
+  if parts.len() != 2 {
+    return [-1, -1]
+  }
+  [parts[0].to_int() ?? -1, parts[1].to_int() ?? -1]
+}
 // ================================================================ cron
 
 // A cron rule: the minutes, hours, days, months and weekdays it allows.
@@ -772,7 +3840,7 @@ type Cron {
 // Reads "minute hour day month weekday", each `*`, a number, a range
 // `1-5`, a step `*/15` or `1-30/2`, or a list of those `1,15,30`; or
 // one of @hourly, @daily, @weekly, @monthly, @yearly.
-private fn parse_cron(text: String) -> Cron! {
+fn parse_cron(text: String) -> Cron! {
   let t = match text.trim() {
     "@hourly" -> "0 * * * *"
     "@daily" -> "0 0 * * *"
@@ -843,4 +3911,616 @@ private fn cron_field(field: String, low: Int, high: Int, name: String) -> List[
     }
   }
   allowed
+}
+
+// ================================================================ tests
+
+// A store for tests: jobs are kept in memory and nothing runs them until
+// a worker's `drain()` does. Check what was pushed with `queue.pushed`.
+fn fake() -> Store {
+  var s = memory()
+  s.name = "fake"
+  s
+}
+
+// The jobs of `kind` pushed to `s` that haven't run yet, oldest first.
+fn pushed(s: Store, kind: String) -> List[Stored]! {
+  var out: List[Stored] = []
+  for st in list(s, "ready", "", 1_000_000)? {
+    if st.kind == kind {
+      out.push(st)
+    }
+  }
+  out
+}
+
+// ================================================================ the dashboard
+
+/*
+  A dashboard of the store's jobs, for an http server: how many wait, run,
+  are done or dead in each queue, the latest dead jobs with their errors,
+  and buttons to retry, cancel or delete jobs and pause queues (Laravel
+  Horizon's, without its own server).
+
+    let board = queue.dashboard(store, "/jobs", fn(r: http.Request) -> Bool {
+      is_admin(r)                     // who may see it: your own check
+    })
+    http.serve(8080, fn(r: http.Request) -> http.Response {
+      if r.path.starts_with("/jobs") {
+        return board(r)
+      }
+      ...
+    })
+
+  `allow` decides who sees it: payloads can hold private data. Its JSON is
+  at `/jobs/api/counts` and `/jobs/api/jobs?state=dead&queue=emails`.
+  Changes are POSTs that must carry the header `X-Binx-Queue: 1`, which
+  the page's buttons send and another site's form can't.
+*/
+fn dashboard(s: Store, prefix: String, allow: fn(http.Request) -> Bool) -> fn(http.Request) -> http.Response {
+  fn(r: http.Request) -> http.Response {
+    if not allow(r) {
+      return http.text("not allowed").status(403)
+    }
+    http.answer(board(s, prefix, r))
+  }
+}
+
+private fn board(s: Store, prefix: String, r: http.Request) -> http.Response! {
+  let path = if r.path.starts_with(prefix) { r.path.slice(prefix.len(), r.path.len()) } else { r.path }
+  let q = query_of(r.query)
+
+  if r.method == "GET" and (path == "" or path == "/") {
+    return http.html(page(s, prefix, q["state"] ?? "dead", q["queue"] ?? "")?)
+  }
+  if r.method == "GET" and path == "/api/counts" {
+    return json_response(json.encode(counts(s)?))
+  }
+  if r.method == "GET" and path == "/api/jobs" {
+    let n = (q["n"] ?? "50").to_int() ?? 50
+    return json_response(json.encode(list(s, q["state"] ?? "", q["queue"] ?? "", n)?))
+  }
+  if r.method == "POST" {
+    if (r.header("x-binx-queue") ?? "") != "1" {
+      return Forbidden("queue: a change needs the header X-Binx-Queue: 1")
+    }
+    let parts = path.split("/")
+    // ["", "jobs", "42", "retry"] or ["", "queues", "emails", "pause"]
+    if parts.len() == 4 and parts[1] == "jobs" {
+      let id = parts[2].to_int() ?? 0
+      let changed = match parts[3] {
+        "retry" -> retry(s, id)?
+        "cancel" -> cancel(s, id)?
+        "delete" -> delete(s, id)?
+        _ -> return NotFound("queue: no such change: {parts[3]}")
+      }
+      return json_response(json.encode(changed))
+    }
+    if parts.len() == 4 and parts[1] == "queues" {
+      match parts[3] {
+        "pause" -> pause(s, parts[2])?
+        "resume" -> resume(s, parts[2])?
+        "retry" -> {
+          let _ = retry_all(s, parts[2])?
+        }
+        _ -> return NotFound("queue: no such change: {parts[3]}")
+      }
+      return json_response("true")
+    }
+  }
+  NotFound("queue: nothing at {r.path}")
+}
+
+private fn json_response(body: String) -> http.Response {
+  http.Response(200, "application/json", body, [])
+}
+
+// "state=dead&queue=emails" as a map (values decoded).
+private fn query_of(text: String) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  for pair in text.split("&") {
+    let eq = pair.find("=") ?? -1
+    if eq > 0 {
+      out[unescape(pair.slice(0, eq))] = unescape(pair.slice(eq + 1, pair.len()))
+    }
+  }
+  out
+}
+
+// A URL-encoded text: "+" and %XX.
+private fn unescape(text: String) -> String {
+  let b = text.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+  while i < b.len() {
+    let c = b.byte(i)
+    if c == 43 {
+      out.push(32)
+    } else if c == 37 and i + 2 < b.len() and hex_value(b.byte(i + 1)) >= 0 and hex_value(b.byte(i + 2)) >= 0 {
+      out.push(hex_value(b.byte(i + 1)) * 16 + hex_value(b.byte(i + 2)))
+      i += 2
+    } else {
+      out.push(c)
+    }
+    i += 1
+  }
+  // Every item is a byte: from_list can't fail.
+  (Bytes.from_list(out) ?? text.to_bytes()).to_string() ?? text
+}
+
+// Text made safe inside HTML.
+fn escape_html(text: String) -> String {
+  text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+private fn page(s: Store, prefix: String, state: String, queue_name: String) -> String! {
+  let all = counts(s)?
+
+  // Queues and states, as rows.
+  var names: List[String] = []
+  for key in all.keys() {
+    let name = key.slice(0, key.find("/") ?? 0)
+    if not listed(names, name) {
+      names.push(name)
+    }
+  }
+  var rows = ""
+  for name in sorted_texts(names) {
+    let stopped = paused(s, name) catch _ { false }
+    let button = if stopped {
+      "<button onclick=\"act('/queues/{esc_url(name)}/resume')\">resume</button>"
+    } else {
+      "<button onclick=\"act('/queues/{esc_url(name)}/pause')\">pause</button>"
+    }
+    rows = rows + "<tr><td>{escape_html(name)}{if stopped { " (paused)" } else { "" }}</td>"
+    for st in ["ready", "running", "done", "dead", "cancelled"] {
+      let n = all["{name}/{st}"] ?? 0
+      rows = rows + "<td><a href=\"{escape_html(prefix)}/?state={st}&queue={esc_url(name)}\">{n}</a></td>"
+    }
+    rows = rows + "<td>{button} <button onclick=\"act('/queues/{esc_url(name)}/retry')\">retry dead</button></td></tr>"
+  }
+
+  // The jobs asked for.
+  var jobs = ""
+  for st in list(s, state, queue_name, 200)? {
+    jobs = jobs + "<tr><td>{st.id}</td><td>{escape_html(st.queue)}</td><td>{escape_html(st.kind)}</td>"
+    jobs = jobs + "<td>{st.attempt}/{st.max_attempts}</td><td>{escape_html(st.state)}</td>"
+    jobs = jobs + "<td><code>{escape_html(clip(st.payload))}</code></td>"
+    jobs = jobs + "<td>{escape_html(clip(st.last_error))}</td><td>{escape_html(st.progress)}</td>"
+    jobs = jobs + "<td><button onclick=\"act('/jobs/{st.id}/retry')\">retry</button> "
+    jobs = jobs + "<button onclick=\"act('/jobs/{st.id}/cancel')\">cancel</button> "
+    jobs = jobs + "<button onclick=\"act('/jobs/{st.id}/delete')\">delete</button></td></tr>"
+  }
+
+  let title = if queue_name == "" { escape_html(state) } else { "{escape_html(state)} in {escape_html(queue_name)}" }
+  """
+  <!DOCTYPE html>
+  <html lang="en"><head><meta charset="utf-8"><title>Jobs</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+  body \{ font: 14px/1.5 system-ui, sans-serif; margin: 2rem; color: #222; }
+  table \{ border-collapse: collapse; margin: 1rem 0 2rem; }
+  td, th \{ padding: .3rem .7rem; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
+  code \{ font-size: 12px; }
+  button \{ font-size: 12px; }
+  </style></head><body>
+  <h1>Jobs</h1>
+  <table><tr><th>queue</th><th>ready</th><th>running</th><th>done</th><th>dead</th><th>cancelled</th><th></th></tr>
+  {rows}</table>
+  <h2>{title}</h2>
+  <table><tr><th>id</th><th>queue</th><th>kind</th><th>tries</th><th>state</th><th>payload</th><th>error</th><th>progress</th><th></th></tr>
+  {jobs}</table>
+  <script>
+  function act(path) \{
+    fetch({json.encode(prefix)} + path, \{ method: "POST", headers: \{ "X-Binx-Queue": "1" } })
+      .then(function () \{ location.reload() })
+  }
+  </script>
+  </body></html>
+  """
+}
+
+private fn clip(text: String) -> String {
+  if text.len() <= 200 {
+    return text
+  }
+  text.slice(0, 200) + "..."
+}
+
+// A queue name inside a link: only letters, digits and - _ . are kept as
+// they are.
+private fn esc_url(text: String) -> String {
+  let b = text.to_bytes()
+  var out = ""
+  for i in 0..b.len() {
+    let c = b.byte(i)
+    let plain = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95 or c == 46
+    if plain {
+      out = out + ((Bytes.from_list([c]) ?? "".to_bytes()).to_string() ?? "")
+    } else {
+      out = out + "%" + hex_digit(c / 16) + hex_digit(c % 16)
+    }
+  }
+  out
+}
+
+private fn sorted_texts(xs: List[String]) -> List[String] {
+  var out = xs
+  for i in 1..out.len() {
+    let x = out[i]
+    var k = i - 1
+    while k >= 0 and text_before(x, out[k]) {
+      out[k + 1] = out[k]
+      k -= 1
+    }
+    out[k + 1] = x
+  }
+  out
+}
+
+// A hex digit's value (0-9, a-f, A-F), or -1.
+private fn hex_value(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}
+
+private fn hex_digit(n: Int) -> String {
+  "0123456789ABCDEF".slice(n, n + 1)
+}
+
+// Whether `a` comes before `b`, byte by byte.
+private fn text_before(a: String, b: String) -> Bool {
+  let x = a.to_bytes()
+  let y = b.to_bytes()
+  var i = 0
+  while i < x.len() and i < y.len() {
+    if x.byte(i) != y.byte(i) {
+      return x.byte(i) < y.byte(i)
+    }
+    i += 1
+  }
+  x.len() < y.len()
+}
+
+// ================================================================ checking a store
+
+/*
+  Checks that a store behaves as the queue expects: what every backend's
+  tests run, so all stores work the same. Uses queues of its own (named
+  from a random prefix), so it can run on a store that holds other jobs.
+
+    fn test_my_store() -> ! {
+      queue.check_store(my_backend.store(url)?)
+    }
+
+  A difference is a failure naming what was expected.
+*/
+fn check_store(s: Store) -> ! {
+  let p = "check-{crypto.random_bytes(4).hex()}"
+  check_push_and_find(s, "{p}-a")?
+  check_claim_order(s, "{p}-b")?
+  check_unique(s, "{p}-c")?
+  check_finish(s, "{p}-d")?
+  check_changes(s, "{p}-e")?
+  check_lists(s, "{p}-f")?
+  check_rescue_and_prune(s, "{p}-g")?
+  check_wake(s, "{p}-h")?
+  check_wall_clock(s, "{p}-i")?
+  match s.coord {
+    some(c) -> check_coord(c, p)?
+    none -> {}
+  }
+}
+
+/*
+  Times are the wall clock's (Unix ms), as `at()` gives them: a job due a
+  minute ago runs now, one due in a minute doesn't yet, and its run_at is
+  within a few seconds of the moment asked. A store measuring with
+  another clock (time.now_ms(), which starts at boot) fails here.
+*/
+private fn check_wall_clock(s: Store, q: String) -> ! {
+  let past = time.now().add_seconds(-60)
+  let due = push(s, job("check", "due").on_queue(q).at(past))?
+  let later = push(s, job("check", "later").on_queue(q).at(time.now().add_seconds(60)))?
+  let at = found(s, due)?.run_at_ms
+  expect_true("a job's run_at is the wall clock's ({at} for {past.unix_ms()})", at >= past.unix_ms() - 2_000 and at <= past.unix_ms() + 2_000)
+  let claim = s.claim
+  let got = claim(q, 5)?
+  expect_int("jobs due by the wall clock", got.len(), 1)
+  expect_int("the job due a minute ago", got[0].id, due)
+  expect("the job due in a minute", found(s, later)?.state, "ready")
+}
+
+private fn expect(what: String, got: String, want: String) -> ! {
+  if got != want {
+    return Failed("queue store check: {what}: got {got}, expected {want}")
+  }
+}
+
+private fn expect_int(what: String, got: Int, want: Int) -> ! {
+  expect(what, "{got}", "{want}")
+}
+
+private fn expect_true(what: String, got: Bool) -> ! {
+  expect(what, "{got}", "true")
+}
+
+private fn found(s: Store, id: Int) -> Stored! {
+  match find(s, id)? {
+    some(st) -> st
+    none -> Failed("queue store check: job {id} wasn't found")
+  }
+}
+
+private fn check_push_and_find(s: Store, q: String) -> ! {
+  var j = job("check", "héllo, Montréal").on_queue(q).with_priority(3).tries(4).with_timeout(5000)
+  j.meta["chain"] = "[]"
+  let id = push(s, j)?
+  expect_true("a pushed job's id is positive", id > 0)
+
+  let st = found(s, id)?
+  expect("its kind", st.kind, "check")
+  expect("its payload", st.payload, "héllo, Montréal")
+  expect("its queue", st.queue, q)
+  expect("its state", st.state, "ready")
+  expect_int("its attempt", st.attempt, 0)
+  expect_int("its tries", st.max_attempts, 4)
+  expect("its meta", st.meta["chain"] ?? "(none)", "[]")
+
+  match find(s, 999_999_999_999)? {
+    some(_) -> return Failed("queue store check: a job that doesn't exist was found")
+    none -> {}
+  }
+
+  let ids = push_all(s, [job("check", "1").on_queue(q), job("check", "2").on_queue(q)])?
+  expect_int("push_all gives an id per job", ids.len(), 2)
+  expect_true("push_all's ids differ", ids[0] != ids[1])
+}
+
+private fn check_claim_order(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let later = push(s, job("check", "later").on_queue(q).delay(3_600_000))?
+  let low = push(s, job("check", "low").on_queue(q).with_priority(5))?
+  let first = push(s, job("check", "first").on_queue(q))?
+  let second = push(s, job("check", "second").on_queue(q))?
+
+  let got = claim(q, 2)?
+  expect_int("claim takes at most n", got.len(), 2)
+  expect_int("priority 0 first, oldest first", got[0].id, first)
+  expect_int("then the next", got[1].id, second)
+  expect_int("a claimed job's attempt is counted", got[0].attempt, 1)
+  expect("a claimed job runs", found(s, first)?.state, "running")
+
+  let rest = claim(q, 10)?
+  expect_int("then the lower priority, not the later one", rest.len(), 1)
+  expect_int("the lower priority", rest[0].id, low)
+  expect_int("nothing left that's due", claim(q, 10)?.len(), 0)
+  expect("the later one waits", found(s, later)?.state, "ready")
+  expect_int("another queue's jobs aren't taken", claim("{q}-other", 10)?.len(), 0)
+}
+
+private fn check_unique(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let a = push(s, job("check", "1").on_queue(q).unique_by("{q}-k"))?
+  let b = push(s, job("check", "2").on_queue(q).unique_by("{q}-k"))?
+  expect_int("a unique key pushed twice gives the waiting job", b, a)
+
+  // Until done and kept: still taken after it ran.
+  let got = claim(q, 10)?
+  finish(got[0], Finish("done", "", 0, true, 0, ""))?
+  expect_int("still taken once done", push(s, job("check", "3").on_queue(q).unique_by("{q}-k"))?, a)
+
+  // Until started: free once it runs.
+  let c = push(s, job("check", "4").on_queue(q).unique_until_started("{q}-u"))?
+  expect_int("taken while it waits", push(s, job("check", "5").on_queue(q).unique_until_started("{q}-u"))?, c)
+  let _ = claim(q, 10)?
+  let d = push(s, job("check", "6").on_queue(q).unique_until_started("{q}-u"))?
+  expect_true("free once it started", d != c)
+
+  // For a time: free after it.
+  // (A second: long enough for a slow store under load.)
+  let e = push(s, job("check", "7").on_queue(q).unique_for("{q}-t", 1_000))?
+  expect_int("taken within its time", push(s, job("check", "8").on_queue(q).unique_for("{q}-t", 1_000))?, e)
+  time.sleep(1_200)
+  expect_true("free after its time", push(s, job("check", "9").on_queue(q).unique_for("{q}-t", 1_000))? != e)
+
+  // A dead job's key is free.
+  let f = push(s, job("check", "10").on_queue("{q}-dead").unique_by("{q}-d"))?
+  let taken = claim("{q}-dead", 1)?
+  finish(taken[0], Finish("dead", "gone", 0, true, 1, ""))?
+  expect_true("free once dead", push(s, job("check", "11").on_queue("{q}-dead").unique_by("{q}-d"))? != f)
+}
+
+private fn check_finish(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let touch = s.touch
+  let id = push(s, job("check", "x").on_queue(q))?
+
+  var j = claim(q, 1)? [0]
+  touch(id, "half way")?
+  expect("progress is kept", found(s, id)?.progress, "half way")
+
+  // Tried again now: claimable, its attempt goes on.
+  j.meta["seen"] = "1"
+  finish(j, Finish("ready", "first failure", 0, true, 1, ""))?
+  let st = found(s, id)?
+  expect("tried again: ready", st.state, "ready")
+  expect("its error", st.last_error, "first failure")
+  expect("meta given at the end is kept", st.meta["seen"] ?? "", "1")
+  j = claim(q, 1)? [0]
+  expect_int("the second attempt", j.attempt, 2)
+  expect_int("its errors are kept", j.exceptions, 1)
+
+  // Not counted: the attempt is given back.
+  finish(j, Finish("ready", "snoozed", 0, false, 1, ""))?
+  j = claim(q, 1)? [0]
+  expect_int("an attempt not counted is given back", j.attempt, 2)
+
+  // Later: not claimable yet.
+  finish(j, Finish("ready", "later", 3_600_000, true, 1, ""))?
+  expect_int("not before its time", claim(q, 1)?.len(), 0)
+
+  // Done, with a result; finishing again changes nothing.
+  let id2 = push(s, job("check", "y").on_queue("{q}-2"))?
+  let k = claim("{q}-2", 1)? [0]
+  finish(k, Finish("done", "", 0, true, 0, "42 rows"))?
+  finish(k, Finish("dead", "late", 0, true, 1, ""))?
+  let done = found(s, id2)?
+  expect("done", done.state, "done")
+  expect("its result", done.result, "42 rows")
+}
+
+private fn check_changes(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let change = s.change
+  let a = push(s, job("check", "a").on_queue(q))?
+  expect_true("a waiting job is cancelled", change(a, "cancel")?)
+  expect("cancelled", found(s, a)?.state, "cancelled")
+  expect_true("a cancelled job can't be cancelled again", not change(a, "cancel")?)
+  expect_true("a cancelled job is retried", change(a, "retry")?)
+  let again = found(s, a)?
+  expect("retried: ready", again.state, "ready")
+  expect_int("from its first try", again.attempt, 0)
+
+  let j = claim(q, 1)? [0]
+  expect_true("a running job isn't cancelled", not change(a, "cancel")?)
+  expect_true("a running job isn't deleted", not change(a, "delete")?)
+  expect_true("a running job isn't retried", not change(a, "retry")?)
+  finish(j, Finish("dead", "gone", 0, true, 1, ""))?
+  expect_true("a dead job is retried", change(a, "retry")?)
+  expect_true("a ready job is deleted", change(a, "delete")?)
+  match find(s, a)? {
+    some(_) -> return Failed("queue store check: a deleted job was still found")
+    none -> {}
+  }
+  expect_true("a job that doesn't exist isn't changed", not change(a, "retry")?)
+  let refused = match change(a, "archive") {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+  expect("an unknown change", refused, "queue: a job can be retried, cancelled or deleted, not archive")
+}
+
+private fn check_lists(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let a = push(s, job("check", "a").on_queue(q))?
+  let b = push(s, job("check", "b").on_queue(q))?
+  let c = push(s, job("check", "c").on_queue(q))?
+  let j = claim(q, 1)? [0]
+  finish(j, Finish("dead", "gone", 0, true, 1, ""))?
+
+  let ready = list(s, "ready", q, 10)?
+  expect_int("two wait", ready.len(), 2)
+  expect_int("oldest first", ready[0].id, b)
+  expect_int("then", ready[1].id, c)
+  expect_int("at most n", list(s, "", q, 2)?.len(), 2)
+  expect_int("every state", list(s, "", q, 10)?.len(), 3)
+  expect_int("the dead one", list(s, "dead", q, 10)? [0].id, a)
+
+  let all = counts(s)?
+  expect_int("counts: ready", all["{q}/ready"] ?? 0, 2)
+  expect_int("counts: dead", all["{q}/dead"] ?? 0, 1)
+
+  expect_int("clear the dead", clear(s, q, "dead")?, 1)
+  expect_int("clear the rest", clear(s, q, "")?, 2)
+  expect_int("nothing left", list(s, "", q, 10)?.len(), 0)
+}
+
+private fn check_rescue_and_prune(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let rescue = s.rescue
+  let prune = s.prune
+  let a = push(s, job("check", "a").on_queue(q).with_timeout(1))?
+  let b = push(s, job("check", "b").on_queue(q).with_timeout(1).tries(1))?
+  let _ = claim(q, 2)?
+  time.sleep(30)
+  expect_true("both are rescued", rescue(0)? >= 2)
+  let ra = found(s, a)?
+  expect("one with tries left is ready", ra.state, "ready")
+  expect("its error says why", ra.last_error, "its worker stopped while running it")
+  expect("one out of tries is dead", found(s, b)?.state, "dead")
+
+  let j = claim(q, 1)? [0]
+  finish(j, Finish("done", "", 0, true, 0, ""))?
+  time.sleep(30)
+  expect_true("old done jobs go", prune(10)? >= 1)
+  match find(s, a)? {
+    some(_) -> return Failed("queue store check: a pruned job was still found")
+    none -> {}
+  }
+  expect("a dead job stays", found(s, b)?.state, "dead")
+}
+
+private fn check_wake(s: Store, q: String) -> ! {
+  let wake = s.wake
+  match wake([q])? {
+    none -> {}
+    some(w) -> {
+      let _ = push(s, job("check", "w").on_queue("{q}-other"))?
+      let _ = push(s, job("check", "w").on_queue(q))?
+      let got = w.ch.receive_within(5000) ?? "(nothing)"
+      expect("a push wakes its queue's workers", got, q)
+      let stop = w.stop
+      stop()
+    }
+  }
+}
+
+private fn check_coord(c: Coord, p: String) -> ! {
+  let lock = c.lock
+  let unlock = c.unlock
+  let add = c.add
+  let get = c.get
+  let set = c.set
+  let forget = c.forget
+  let append = c.append
+  let shift = c.shift
+  let take = c.take
+
+  expect_true("a free lock is taken", lock("{p}:l", 60_000)?)
+  expect_true("a taken lock isn't", not lock("{p}:l", 60_000)?)
+  unlock("{p}:l")?
+  expect_true("an unlocked lock is taken again", lock("{p}:l", 60_000)?)
+  expect_true("a short lock", lock("{p}:s", 30)?)
+  time.sleep(80)
+  expect_true("an expired lock is taken again", lock("{p}:s", 60_000)?)
+
+  expect_int("a counter starts at 0", add("{p}:n", 2, 0)?, 2)
+  expect_int("and adds", add("{p}:n", -5, 0)?, -3)
+  expect("a counter reads as text", get("{p}:n")? ?? "(none)", "-3")
+  expect_int("a short counter", add("{p}:e", 1, 30)?, 1)
+  time.sleep(80)
+  expect_int("an expired counter starts again", add("{p}:e", 1, 30)?, 1)
+
+  set("{p}:v", "Québec", 0)?
+  expect("a value", get("{p}:v")? ?? "(none)", "Québec")
+  forget("{p}:v")?
+  expect("a forgotten value", get("{p}:v")? ?? "(none)", "(none)")
+  set("{p}:t", "x", 30)?
+  time.sleep(80)
+  expect("an expired value", get("{p}:t")? ?? "(none)", "(none)")
+
+  expect_int("a list grows", append("{p}:q", "a", 0)?, 1)
+  expect_int("in order", append("{p}:q", "b", 0)?, 2)
+  let _ = append("{p}:q", "c", 0)?
+  expect("the first is shifted", shift("{p}:q")? ?? "(none)", "a")
+  expect("taken: the rest", take("{p}:q")?.join(","), "b,c")
+  expect("taken lists are gone", shift("{p}:q")? ?? "(none)", "(none)")
+  expect_int("an empty take", take("{p}:q")?.len(), 0)
+  expect("a missing value", get("{p}:missing")? ?? "(none)", "(none)")
+  set("{p}:plain", "x", 0)?
+  expect("a value isn't a list", shift("{p}:plain")? ?? "(none)", "(none)")
 }

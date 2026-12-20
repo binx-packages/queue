@@ -1,0 +1,177 @@
+// Encrypted stores: what's sealed, what opens, and what doesn't.
+
+import base64
+
+import queue
+
+// ------------------------------------------------------------ helpers
+
+fn raw_of(s: queue.Store, id: Int) -> queue.Stored! {
+  match queue.find(s, id)? {
+    some(st) -> st
+    none -> Failed("job {id} not found")
+  }
+}
+
+fn key_of(n: Int) -> Bytes {
+  var xs: List[Int] = []
+  for i in 0..32 {
+    xs.push((i * 7 + n) % 256)
+  }
+  Bytes.from_list(xs) ?? panic("key")
+}
+
+fn opens(r: queue.Stored?!) -> String {
+  match r {
+    ok(st) -> match st {
+      some(x) -> x.payload
+      none -> "gone"
+    }
+    err(e) -> e.message
+  }
+}
+
+// A handler that records each payload on the channel named `log`.
+fn recorder(log: String) -> fn(queue.Job) -> ! {
+  fn(j: queue.Job) -> ! {
+    let ch: Channel[String] = channel_named(log)
+    ch.send(j.payload)
+  }
+}
+
+fn seen(log: String) -> String {
+  let ch: Channel[String] = channel_named(log)
+  var out: List[String] = []
+  var more = true
+  while more {
+    match ch.receive_within(0) {
+      some(x) -> out.push(x)
+      none -> more = false
+    }
+  }
+  out.join(";")
+}
+
+// ------------------------------------------------------------ tests
+
+fn test_a_key_is_32_bytes() -> ! {
+  match queue.memory().encrypted(key_of(1).slice(0, 16)) {
+    ok(_) -> panic("a short key was accepted")
+    err(e) -> assert_eq(e.message, "queue: an encryption key is 32 bytes, got 16")
+  }
+}
+
+fn test_payloads_are_sealed_and_opened() -> ! {
+  let raw = queue.memory()
+  let s = raw.encrypted(key_of(1))?
+  let id = queue.push(s, queue.job("charge", "card 4111 1111 1111 1111"))
+
+  // Stored sealed: nothing of it shows.
+  let kept = raw_of(raw, id)?
+  assert_eq(kept.payload.starts_with("enc1:"), true)
+  assert_eq(kept.payload.contains("4111"), false)
+
+  // Read through the key: as pushed.
+  assert_eq(raw_of(s, id)?.payload, "card 4111 1111 1111 1111")
+  assert_eq(queue.list(s, "ready", "", 10)? [0].payload, "card 4111 1111 1111 1111")
+
+  // Sealed twice, the same text gives different bytes (a nonce each time).
+  let id2 = queue.push(s, queue.job("charge", "card 4111 1111 1111 1111"))
+  assert_eq(raw_of(raw, id2)?.payload != kept.payload, true)
+}
+
+fn test_a_worker_gets_the_payload_and_saves_a_sealed_result() -> ! {
+  let raw = queue.memory()
+  let s = raw.encrypted(key_of(2))?
+  let w = queue.worker(s).handle("charge", fn(j: queue.Job) -> ! {
+    assert_eq(j.payload, "order 42")
+    queue.result("receipt for {j.payload}")
+  })
+  let id = queue.push(s, queue.job("charge", "order 42"))
+  w.drain()
+  assert_eq(raw_of(s, id)?.state, "done")
+  assert_eq(raw_of(s, id)?.result, "receipt for order 42")
+  assert_eq(raw_of(raw, id)?.result.starts_with("enc1:"), true)
+}
+
+fn test_chains_are_sealed_too() -> ! {
+  let raw = queue.memory()
+  let s = raw.encrypted(key_of(3))?
+  let id = queue.push(s, queue.chain([queue.job("step", "first"), queue.job("step", "secret second")]).first())
+  let chain = raw_of(raw, id)?.meta["chain"] ?? ""
+  assert_eq(chain.starts_with("enc1:"), true)
+  assert_eq(chain.contains("secret"), false)
+  assert_eq((raw_of(s, id)?.meta["chain"] ?? "").contains("secret second"), true)
+
+  // The next job of the chain runs with its payload, as pushed.
+
+  let w = queue.worker(s).handle("step", recorder("enc.chain"))
+  w.drain()
+  assert_eq(seen("enc.chain"), "first;secret second")
+}
+
+fn test_grouped_payloads_are_sealed_while_they_wait() -> ! {
+  let raw = queue.memory()
+  let s = raw.encrypted(key_of(4))?
+  for n in ["alpha", "beta"] {
+    queue.push(s, queue.job("digest", n).grouped("g", 3_600_000, 2))
+  }
+  let w = queue.worker(s).handle("digest", recorder("enc.group"))
+  w.drain()
+  assert_eq(seen("enc.group"), "[\"alpha\",\"beta\"]")
+
+  // While waiting, the shared list holds them sealed.
+  queue.push(s, queue.job("digest", "gamma").grouped("h", 3_600_000, 5))
+  let c = raw.coord ?? panic("the memory store has locks and counters")
+  let shift = c.shift
+  let waiting = shift("binx.group:h")? ?? ""
+  assert_eq(waiting.starts_with("enc1:"), true)
+
+  // Read through the key, it opens.
+  let sc = s.coord ?? panic("coord")
+  let append = sc.append
+  let take = sc.take
+  let sshift = sc.shift
+  append("binx.group:k", "one", 60_000)?
+  append("binx.group:k", "two", 60_000)?
+  assert_eq(sshift("binx.group:k")? ?? "", "one")
+  assert_eq(take("binx.group:k")?.join(","), "two")
+  assert_eq(sshift("binx.group:k")? ?? "none", "none")
+}
+
+fn test_another_key_or_a_change_doesnt_open() -> ! {
+  let raw = queue.memory()
+  let s = raw.encrypted(key_of(5))?
+  let id = queue.push(s, queue.job("charge", "order 7"))
+
+  let other = raw.encrypted(key_of(6))?
+  assert_eq(opens(queue.find(other, id)), "queue: a payload that doesn't open with this key (another key, or changed)")
+  match queue.list(other, "", "", 10) {
+    ok(_) -> panic("listed with another key")
+    err(e) -> assert_eq(e.message.contains("doesn't open"), true)
+  }
+  // A worker with the wrong key stops on it, saying why.
+  let w = queue.worker(other).handle("charge", fn(_j: queue.Job) -> ! {})
+  match w.drain() {
+    ok(_) -> panic("ran a job it couldn't open")
+    err(e) -> assert_eq(e.message.contains("doesn't open"), true)
+  }
+}
+
+fn test_old_plain_jobs_still_open_and_broken_ones_dont() -> ! {
+  let raw = queue.memory()
+  let plain = queue.push(raw, queue.job("charge", "from before"))
+  let short = queue.push(raw, queue.job("charge", "enc1:" + base64.encode("tiny".to_bytes())))
+  let s = raw.encrypted(key_of(7))?
+  assert_eq(opens(queue.find(s, plain)), "from before")
+  assert_eq(opens(queue.find(s, short)), "queue: an encrypted payload that's too short")
+  assert_eq(opens(queue.find(s, 999)), "gone")
+}
+
+fn test_a_store_without_locks_and_counters() -> ! {
+  var bare = queue.memory()
+  bare.coord = none
+  let s = bare.encrypted(key_of(8))?
+  let id = queue.push(s, queue.job("charge", "no coord"))
+  assert_eq(opens(queue.find(s, id)), "no coord")
+}

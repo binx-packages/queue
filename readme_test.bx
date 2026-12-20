@@ -1,0 +1,146 @@
+// The README's examples, put together, against the memory store: they compile and run.
+
+import http
+import json
+import queue
+import time
+
+fn send_receipt(j: queue.Job) -> ! {
+  print(j.payload)
+}
+
+fn alert(text: String) {
+  print(text)
+}
+
+fn needs_open_store(j: queue.Job, next: fn(queue.Job) -> !) -> ! {
+  next(j)
+}
+
+fn is_admin(r: http.Request) -> Bool {
+  (r.header("x-admin") ?? "") == "yes"
+}
+
+fn make_report(j: queue.Job) -> ! {
+  queue.progress(j, "40%")
+  queue.result("reports/2026-12.pdf")
+}
+
+fn test_the_readme() -> ! {
+  let jobs = queue.memory()
+  let id = 42
+  let day = "2026-12-20"
+  let montreal = time.zone("America/Montreal")?
+
+  let reminder = queue.job("remind", "7")
+    .on_queue("emails")
+    .delay(3_600_000)
+    .with_priority(1)
+    .tries(5)
+    .with_timeout(30_000)
+  queue.push(jobs, reminder)?
+  queue.push_all(jobs, [queue.job("a", ""), queue.job("b", "")])?
+  queue.push(jobs, queue.job("x", "").at(time.date_time(2027, 1, 1, 9, 0, 0).in_zone(montreal)))?
+
+  queue.push(jobs, queue.job("charge", "1").unique_by("charge-1"))?
+  queue.push(jobs, queue.job("sync", "2").unique_for("sync-2", 600_000))?
+  queue.push(jobs, queue.job("rebuild_index", "").unique_until_started("rebuild"))?
+
+  queue.push(jobs, queue.job("call_courier", "{id}")
+    .backoff([10_000, 60_000, 300_000])
+    .retry_until(time.now().add(time.hours(2)))
+    .max_errors(3)
+    .fail_when_too_long())?
+
+  queue.push(jobs, queue.chain([
+    queue.job("resize", "{id}"),
+    queue.job("watermark", "{id}"),
+    queue.job("publish", "{id}"),
+  ]).on_failure(queue.job("tell_editor", "{id}")).first())?
+
+  let b = queue.batch([queue.job("import_rows", "1-1000"), queue.job("import_rows", "1001-2000")])
+    .named("import march")
+    .then(queue.job("tell_admin", "import done"))
+    .catch(queue.job("tell_admin", "import failed"))
+    .allowing_failures()
+    .dispatch(jobs)?
+  match queue.batch_status(jobs, b)? {
+    some(st) -> print("{st.name}: {st.percent()}% ({st.done} of {st.total}, {st.failed} failed)")
+    none -> print("gone")
+  }
+  queue.cancel_batch(jobs, b)?
+
+  queue.workflow()
+    .step("fetch", queue.job("fetch_orders", day), [])
+    .step("totals", queue.job("totals", day), ["fetch"])
+    .step("stock", queue.job("stock", day), ["fetch"])
+    .step("report", queue.job("send_report", day), ["totals", "stock"])
+    .dispatch(jobs)?
+
+  queue.push(jobs, queue.job("import", "f").without_overlapping("import-f"))?
+  queue.push(jobs, queue.job("apply", "e").in_sequence("ledger-1"))?
+  queue.push(jobs, queue.job("notify", "m").grouped("digest-1", 60_000, 100))?
+
+  let w = queue.worker(jobs)
+    .handle("send_receipt", send_receipt)
+    .handle("daily_report", make_report)
+    .serve("default", 10)
+    .serve("emails", 3)
+    .serve_in_order(["high", "low"], 5)
+    .limit("call_courier", 10, 1_000)
+    .at_most("rebuild_index", 1)
+    .throttle_errors("charge", 5, 60_000)
+    .around(fn(j: queue.Job, next: fn(queue.Job) -> !) -> ! {
+    let started = time.now_ms()
+    next(j) catch e {
+      print("{j.kind} failed after {time.now_ms() - started} ms")
+      return e
+    }
+    print("{j.kind} took {time.now_ms() - started} ms")
+  })
+    .around_kind("charge", needs_open_store)
+    .on_event(fn(e: queue.Event) {
+    if e.what == "dead" {
+      alert("{e.job.kind} {e.job.id} died: {e.error}")
+    }
+  })
+    .every(queue.weekdays_at("09:00"), queue.job("daily_report", ""))?
+    .every("*/10 * * * *", queue.job("sync_stock", ""))?
+    .in_zone(time.zone("America/Montreal")?)
+    .poll_every(50)
+    .keep_done(60_000)
+  let _ = w
+
+  print(queue.every_minutes(5) + queue.hourly_at(15) + queue.daily_at("03:30") + queue.weekly_on(1, "08:00") + queue.monthly_on(1, "06:00"))
+
+  let found = queue.find(jobs, 1)?
+  let _ = found
+  queue.list(jobs, "ready", "emails", 50)?
+  queue.dead(jobs, 50)?
+  queue.retry(jobs, 1)?
+  queue.retry_all(jobs, "emails")?
+  queue.cancel(jobs, 1)?
+  queue.delete(jobs, 1)?
+  queue.clear(jobs, "emails", "dead")?
+  queue.counts(jobs)?
+  queue.size(jobs, "emails")?
+  queue.pause(jobs, "emails")?
+  queue.resume(jobs, "emails")?
+
+  let key = "0123456789abcdef0123456789abcdef".to_bytes()
+  let sealed = queue.memory().encrypted(key)?
+  let _ = sealed
+
+  let board = queue.dashboard(jobs, "/jobs", fn(r: http.Request) -> Bool {
+    is_admin(r)
+  })
+  let _ = board
+
+  let fake = queue.fake()
+  queue.push(fake, queue.job("send_receipt", json.encode("order")))?
+  let pushed = queue.pushed(fake, "send_receipt")?
+  assert_eq(pushed.len(), 1)
+  queue.worker(fake).handle("send_receipt", send_receipt).drain()?
+  let sent = queue.find(fake, pushed[0].id)? ?? panic("the job is gone")
+  assert_eq(sent.state, "done")
+}

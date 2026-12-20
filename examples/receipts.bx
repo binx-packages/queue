@@ -1,0 +1,103 @@
+/*
+  Orders and their receipts: a job pushed with the order, in one
+  transaction, a schedule, a job that fails once and is tried again, and
+  the dead-job tools.
+
+  Run it against a PostgreSQL of your own:
+
+    DATABASE_URL=postgres://shop:secret@localhost:5432/shop binx run receipts.bx
+*/
+
+import env
+import json
+import postgres
+import queue
+import time
+
+type Order {
+  id: Int
+  email: String
+  total: String
+}
+
+// ------------------------------------------------------------ handlers
+
+// Sends the receipt of one order. A payload that isn't an order can never
+// work: `Invalid` cancels the job instead of trying again.
+fn send_receipt(j: queue.Job) -> ! {
+  let order: Order? = json.decode(j.payload)
+
+  match order {
+    some(o) -> print("receipt: order {o.id}, {o.total} $, sent to {o.email}")
+    none -> return Invalid("not an order: {j.payload}")
+  }
+}
+
+// Fails the first time, as a mail server that's down would: the job is
+// tried again after 16 seconds.
+fn call_courier(j: queue.Job) -> ! {
+  if j.attempt == 1 {
+    return Unavailable("the courier's API didn't answer")
+  }
+  print("courier called for order {j.payload}, try {j.attempt}")
+}
+
+fn daily_report(j: queue.Job) -> ! {
+  print("report made at {time.now().in_zone(time.zone("America/Montreal")?).iso()}")
+}
+
+// ------------------------------------------------------------ main
+
+fn main() -> ! {
+  let url = env.get("DATABASE_URL") ?? "postgres://shop:secret@localhost:5432/shop"
+  let db = postgres.connect(url)
+  queue.install(db)
+
+  db.run("""
+    create table if not exists orders (
+      id     bigint primary key,
+      email  text not null,
+      total  numeric(10, 2) not null
+    )
+    """)
+
+  // The order and its jobs are saved together, or not at all.
+  let order = Order(1042, "lea@example.com", "54.90")
+  db.transaction(fn(tx) -> ! {
+    tx.exec(
+      "insert into orders (id, email, total) values ($1, $2, $3) on conflict do nothing",
+      ["{order.id}", order.email, order.total],
+    )
+
+    queue.push(tx, queue.job("send_receipt", json.encode(order))
+      .unique_by("receipt-{order.id}"))
+
+    queue.push(tx, queue.job("call_courier", "{order.id}")
+      .on_queue("couriers")
+      .tries(5))
+  })
+
+  // A worker for both queues, and a report every weekday at 9:00.
+  let running = queue.worker(url)
+    .handle("send_receipt", send_receipt)
+    .handle("call_courier", call_courier)
+    .handle("daily_report", daily_report)
+    .serve("default", 10)
+    .serve("couriers", 2)
+    .every("0 9 * * 1-5", queue.job("daily_report", ""))?
+    .in_zone(time.zone("America/Montreal")?)
+    .start()
+
+  // Long enough for the courier's second try.
+  time.sleep(20_000)
+
+  for key in queue.counts(db).keys() {
+    print("{key}: {queue.counts(db)[key] ?? 0}")
+  }
+  for j in queue.dead(db) {
+    print("dead: {j.id} {j.kind}: {j.last_error}")
+  }
+
+  running.stop()
+  db.close()
+}

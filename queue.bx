@@ -1,0 +1,846 @@
+/*
+  queue: durable jobs in the background, on PostgreSQL.
+
+    import queue
+
+    queue.install(db)?                                  // once: the table
+
+    let receipt = queue.job("send_receipt", json.encode(order))
+      .unique_by("receipt-{order.id}")
+    queue.push(db, receipt)?
+
+    queue.worker(url)
+      .handle("send_receipt", send_receipt)             // fn(queue.Job) -> !
+      .run()?
+
+  A job is a row, so it survives a restart, a deploy and a crash. Pushed
+  inside a transaction, it exists only if the transaction commits: the
+  order and its receipt are saved together or not at all. Workers are
+  BinX processes that take jobs with `FOR UPDATE SKIP LOCKED` (so two
+  never take the same one) and wake on `LISTEN/NOTIFY` the moment one is
+  pushed. A job that fails is tried again later, waiting longer each
+  time; one that keeps failing is set aside as dead, never lost. As
+  Elixir's Oban, Go's River and Laravel's queues do.
+*/
+
+import crypto
+import postgres
+import process
+import time
+
+// ================================================================ the table
+
+// The table and its indexes: run once, or put it in a migration
+// (`queue.schema()` gives the SQL). Safe to run again.
+fn install(db: postgres.Conn) -> ! {
+  db.run(schema())?
+}
+
+// The SQL that creates the table, for a migration tool.
+fn schema() -> String {
+  """
+  create table if not exists binx_jobs (
+    id            bigserial primary key,
+    queue         text not null default 'default',
+    kind          text not null,
+    payload       text not null default '',
+    state         text not null default 'ready'
+                  check (state in ('ready', 'running', 'done', 'dead', 'cancelled')),
+    priority      integer not null default 0,
+    attempt       integer not null default 0,
+    max_attempts  integer not null default 20,
+    timeout_ms    bigint not null default 900000,
+    run_at        timestamptz not null default now(),
+    unique_key    text,
+    last_error    text,
+    trace         text not null default '',
+    inserted_at   timestamptz not null default now(),
+    started_at    timestamptz,
+    finished_at   timestamptz
+  );
+
+  create index if not exists binx_jobs_ready
+    on binx_jobs (queue, priority, run_at, id) where state = 'ready';
+
+  create unique index if not exists binx_jobs_unique
+    on binx_jobs (unique_key)
+    where unique_key is not null and state in ('ready', 'running', 'done');
+
+  create index if not exists binx_jobs_running
+    on binx_jobs (started_at) where state = 'running';
+  """
+}
+
+// ================================================================ jobs
+
+/*
+  A job: what to do (`kind`, the name a worker handles), with what
+  (`payload`, usually JSON), and how. Built with `queue.job(...)` and its
+  methods; a worker gives it to the handler with `id` and `attempt` set.
+*/
+type Job {
+  id: Int
+  kind: String
+  payload: String
+  queue: String
+  priority: Int          // 0 first, then 1, ...
+  attempt: Int           // 1 the first time it runs
+  max_attempts: Int
+  timeout_ms: Int        // how long one attempt may take
+  delay_ms: Int          // from now, when pushed
+  at_ms: Int             // or at this moment (Unix ms); 0 for none
+  unique_key: String?
+  trace: String          // the trace of the request that pushed it
+
+  // In another queue than "default" (workers choose the queues they serve).
+  fn on_queue(self, name: String) -> Job {
+    var j = self
+    j.queue = name
+    j
+  }
+
+  // Not before `ms` milliseconds from now.
+  fn delay(self, ms: Int) -> Job {
+    var j = self
+    j.delay_ms = ms
+    j
+  }
+
+  // Not before this moment.
+  fn at(self, when: time.Time) -> Job {
+    var j = self
+    j.at_ms = when.unix_ms()
+    j
+  }
+
+  // Pushing it again with the same key does nothing while it waits, runs,
+  // or is done and kept (a day by default): a payment is charged once.
+  fn unique_by(self, key: String) -> Job {
+    var j = self
+    j.unique_key = key
+    j
+  }
+
+  // 0 runs first (the default), then 1, 2, ...
+  fn with_priority(self, n: Int) -> Job {
+    var j = self
+    j.priority = n
+    j
+  }
+
+  // How many attempts before it's set aside as dead (20 by default).
+  fn tries(self, n: Int) -> Job {
+    var j = self
+    j.max_attempts = n
+    j
+  }
+
+  // How long one attempt may run (15 minutes by default) before it's
+  // stopped and counted as failed.
+  fn with_timeout(self, ms: Int) -> Job {
+    var j = self
+    j.timeout_ms = ms
+    j
+  }
+}
+
+// A job to push: `kind` is what a worker's handler is named for.
+fn job(kind: String, payload: String) -> Job {
+  Job(0, kind, payload, "default", 0, 0, 20, 900_000, 0, 0, none, current_trace())
+}
+
+/*
+  Adds the job; gives its id. Pass a transaction's connection to push it
+  with the data it's about: it exists only if the transaction commits.
+  With a unique key already taken, nothing is added and the id is the
+  existing job's.
+*/
+fn push(db: postgres.Conn, j: Job) -> Int! {
+  check(j)?
+
+  let rows = db.query(
+    """
+    insert into binx_jobs
+      (queue, kind, payload, priority, max_attempts, timeout_ms, run_at, unique_key, trace)
+    values
+      ($1, $2, $3, $4::int, $5::int, $6::bigint,
+       case when $7::bigint > 0 then to_timestamp($7::bigint / 1000.0)
+            else now() + $8::bigint * interval '1 millisecond' end,
+       $9, $10)
+    on conflict (unique_key)
+      where unique_key is not null and state in ('ready', 'running', 'done')
+      do nothing
+    returning id
+    """,
+    [j.queue, j.kind, j.payload, "{j.priority}", "{j.max_attempts}", "{j.timeout_ms}",
+    "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace],
+  )?
+
+  if rows.len() == 0 {
+    // The key is taken: the job that has it.
+    let key = j.unique_key ?? ""
+    let same = db.one(
+      "select id from binx_jobs where unique_key = $1 and state in ('ready', 'running', 'done')",
+      [key],
+    )?
+    return same.int("id") ?? 0
+  }
+
+  // Wakes the workers of that queue (at commit, inside a transaction).
+  db.exec("select pg_notify('binx_jobs', $1)", [j.queue])?
+  rows[0].int("id") ?? 0
+}
+
+// A job that can't be pushed as it is.
+private fn check(j: Job) -> ! {
+  if j.kind.trim() == "" {
+    return Invalid("queue: a job needs a kind, the name its handler has")
+  }
+  if j.queue.trim() == "" {
+    return Invalid("queue: a job's queue can't be empty")
+  }
+  if j.max_attempts < 1 {
+    return Invalid("queue: a job needs at least 1 try, got {j.max_attempts}")
+  }
+  if j.timeout_ms < 1 {
+    return Invalid("queue: a job's time limit must be positive, got {j.timeout_ms} ms")
+  }
+  if j.delay_ms < 0 {
+    return Invalid("queue: a delay can't be negative, got {j.delay_ms} ms")
+  }
+}
+
+// The trace this process belongs to (from the observe package's process
+// values), so the job's spans join the request that pushed it.
+private fn current_trace() -> String {
+  let trace = process.get("observe.trace") ?? ""
+  let span = process.get("observe.span") ?? ""
+  if trace == "" or span == "" {
+    return ""
+  }
+  "{trace}/{span}/{process.get("observe.sampled") ?? "1"}"
+}
+
+// ================================================================ dead jobs
+
+// A job set aside after its last try, or cancelled, as the table has it.
+type Stored {
+  id: Int
+  queue: String
+  kind: String
+  payload: String
+  state: String
+  attempt: Int
+  last_error: String
+}
+
+// The dead jobs, oldest first: each tried `max_attempts` times.
+fn dead(db: postgres.Conn) -> List[Stored]! {
+  let rows = db.query(
+    """
+    select id, queue, kind, payload, state, attempt, coalesce(last_error, '') as last_error
+    from binx_jobs where state = 'dead' order by finished_at, id
+    """,
+    [],
+  )?
+  var out: List[Stored] = []
+  for r in rows {
+    out.push(Stored(r.int("id") ?? 0, r.string("queue") ?? "", r.string("kind") ?? "",
+      r.string("payload") ?? "", r.string("state") ?? "", r.int("attempt") ?? 0,
+      r.string("last_error") ?? ""))
+  }
+  out
+}
+
+// Runs a dead or cancelled job again, from its first try.
+fn retry(db: postgres.Conn, id: Int) -> ! {
+  let n = db.exec(
+    """
+    update binx_jobs set state = 'ready', attempt = 0, run_at = now(), finished_at = null
+    where id = $1::bigint and state in ('dead', 'cancelled')
+    """,
+    ["{id}"],
+  )?
+  if n == 0 {
+    return NotFound("queue: no dead or cancelled job {id}")
+  }
+  let q = db.one("select queue from binx_jobs where id = $1::bigint", ["{id}"])?
+  db.exec("select pg_notify('binx_jobs', $1)", [q.string("queue") ?? "default"])?
+}
+
+// Removes a job that hasn't started: waiting, dead or cancelled.
+fn delete(db: postgres.Conn, id: Int) -> ! {
+  let n = db.exec("delete from binx_jobs where id = $1::bigint and state <> 'running'", ["{id}"])?
+  if n == 0 {
+    return NotFound("queue: no job {id} that isn't running")
+  }
+}
+
+// How many jobs are in each state, per queue ("emails/ready" -> 3): for a
+// dashboard or a metric.
+fn counts(db: postgres.Conn) -> Map[String, Int]! {
+  let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+  var out: Map[String, Int] = {}
+  for r in rows {
+    out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+  }
+  out
+}
+
+// ================================================================ workers
+
+// What a worker runs for one kind of job.
+type Handler {
+  kind: String
+  run: fn(Job) -> !
+}
+
+// A queue a worker serves, and how many of its jobs run at once.
+type Served {
+  name: String
+  concurrency: Int
+}
+
+// A job pushed by the worker on a schedule.
+type Scheduled {
+  rule: Cron
+  job: Job
+}
+
+type Worker {
+  url: String
+  handlers: List[Handler]
+  queues: List[Served]
+  schedules: List[Scheduled]
+  zone: time.Zone
+  poll_ms: Int
+  keep_done_ms: Int
+  connections: Int
+
+  // Runs `f` for jobs of this kind. A job whose kind has no handler
+  // fails, and is tried again: a newer worker may know it.
+  fn handle(self, kind: String, f: fn(Job) -> !) -> Worker {
+    var w = self
+    w.handlers.push(Handler(kind, f))
+    w
+  }
+
+  // Serves this queue, with up to `concurrency` of its jobs at once.
+  // Without any, a worker serves "default", 10 at once.
+  fn serve(self, name: String, concurrency: Int) -> Worker {
+    var w = self
+    w.queues.push(Served(name, concurrency))
+    w
+  }
+
+  // Pushes `j` on this cron schedule ("*/5 * * * *": every 5 minutes),
+  // in UTC unless `in_zone` says otherwise. Several workers can have the
+  // same schedule: each time is pushed once.
+  fn every(self, cron: String, j: Job) -> Worker! {
+    let rule = parse_cron(cron)?
+    var w = self
+    w.schedules.push(Scheduled(rule, j))
+    w
+  }
+
+  // The time zone the schedules are read in.
+  fn in_zone(self, zone: time.Zone) -> Worker {
+    var w = self
+    w.zone = zone
+    w
+  }
+
+  // How often to look for jobs without being told (jobs that become due,
+  // a missed notification): 1000 ms by default.
+  fn poll_every(self, ms: Int) -> Worker {
+    var w = self
+    w.poll_ms = ms
+    w
+  }
+
+  // How long done and cancelled jobs are kept (a day by default): their
+  // unique keys stay taken for that long.
+  fn keep_done(self, ms: Int) -> Worker {
+    var w = self
+    w.keep_done_ms = ms
+    w
+  }
+
+  // Starts working, in processes of its own; `running.stop()` ends them.
+  fn start(self) -> Running! {
+    let w = self.checked()?
+    let db = postgres.pool(w.url, w.connections)?
+    install(db)?
+    let notes = postgres.listen(w.url, ["binx_jobs"])?
+
+    var wakes: List[Channel[Int]] = []
+    var procs: List[Process] = []
+    for q in w.queues {
+      // Room for many pushes at once; the fetcher takes them all.
+      let wake: Channel[Int] = channel(256)
+      wakes.push(wake)
+      procs.push(spawn fetch(w, db, q, wake))
+    }
+    procs.push(spawn forward(notes.notes, w.queues, wakes))
+    procs.push(spawn housekeeping(w, db))
+    for s in w.schedules {
+      procs.push(spawn schedule(w, db, s))
+    }
+    Running(procs, notes)
+  }
+
+  // Works until the program ends. The worker's processes are linked to
+  // the one that calls `run`: stopping it stops them, and a crash in them
+  // stops it (so a supervisor around `run` can start it again).
+  fn run(self) -> ! {
+    let r = self.start()?
+    for p in r.procs {
+      process.link(p)
+    }
+    r.wait()
+  }
+
+  // The worker as it will run: a queue to serve, and limits that make sense.
+  private fn checked(self) -> Worker! {
+    var w = self
+    if w.queues.len() == 0 {
+      w.queues.push(Served("default", 10))
+    }
+    var connections = 2
+    for q in w.queues {
+      if q.concurrency < 1 {
+        return Invalid("queue: `{q.name}` needs at least 1 job at a time, got {q.concurrency}")
+      }
+      connections += 1
+    }
+    if w.poll_ms < 10 {
+      return Invalid("queue: poll at most every 10 ms, got {w.poll_ms}")
+    }
+    w.connections = connections
+    w
+  }
+}
+
+// A worker for the database at `url`.
+fn worker(url: String) -> Worker {
+  Worker(url, [], [], [], time.utc_zone(), 1000, 86_400_000, 0)
+}
+
+// A started worker.
+type Running {
+  procs: List[Process]
+  listener: postgres.Listener
+
+  // Waits until the worker has stopped.
+  fn wait(self) {
+    for p in self.procs {
+      p.wait()
+    }
+  }
+
+  // Stops taking jobs; the ones running are stopped too, and run again
+  // later by any worker.
+  fn stop(self) {
+    self.listener.stop()
+    for p in self.procs {
+      p.stop_with("the worker stopped")
+    }
+  }
+}
+
+// One queue: takes ready jobs, up to its concurrency, and runs each in a
+// process of its own.
+private fn fetch(w: Worker, db: postgres.Conn, q: Served, wake: Channel[Int]) {
+  let done: Channel[Int] = channel(q.concurrency)
+  var busy = 0
+
+  while true {
+    // Finished ones free their places.
+    while got_one(done, 0) {
+      busy -= 1
+    }
+
+    let room = q.concurrency - busy
+    var got = 0
+    if room > 0 {
+      match claim(db, q.name, room) {
+        ok(jobs) -> for j in jobs {
+          busy += 1
+          got += 1
+          spawn attempt(w, db, j, done)
+        }
+        err(_) -> time.sleep(w.poll_ms)
+      }
+    }
+
+    // Took all it could: there may be more. Otherwise wait for a push, a
+    // place to free up, or the next look.
+    if got == 0 or got < room {
+      if got_one(done, 0) {
+        busy -= 1
+      } else {
+        wait_for(wake, done, w.poll_ms, busy)
+      }
+    }
+  }
+}
+
+// Waits for a notification or a finished job, at most `ms`; a finished
+// one is put back for the loop to count.
+private fn wait_for(wake: Channel[Int], done: Channel[Int], ms: Int, busy: Int) {
+  let until = time.now_ms() + ms
+  while time.now_ms() < until {
+    if got_one(wake, 0) {
+      // Every push that arrived meanwhile: one look finds them all.
+      while got_one(wake, 0) {
+      }
+      return
+    }
+    if busy > 0 and got_one(done, 0) {
+      done.send(1)
+      return
+    }
+    if got_one(wake, 20) {
+      return
+    }
+  }
+}
+
+// Did a message arrive on `ch` within `ms`?
+private fn got_one(ch: Channel[Int], ms: Int) -> Bool {
+  match ch.receive_within(ms) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// Ready jobs of queue `name`, at most `n`, marked running.
+private fn claim(db: postgres.Conn, name: String, n: Int) -> List[Job]! {
+  // The update gives its rows in no order: sorted again after.
+  let rows = db.query(
+    """
+    with taken as (
+      update binx_jobs
+      set state = 'running', attempt = attempt + 1, started_at = now()
+      where id in (
+        select id from binx_jobs
+        where queue = $1 and state = 'ready' and run_at <= now()
+        order by priority, run_at, id
+        limit $2::int
+        for update skip locked
+      )
+      returning id, queue, kind, payload, priority, run_at, attempt, max_attempts,
+        timeout_ms, unique_key, trace
+    )
+    select * from taken order by priority, run_at, id
+    """,
+    [name, "{n}"],
+  )?
+  var jobs: List[Job] = []
+  for r in rows {
+    jobs.push(Job(r.int("id") ?? 0, r.string("kind") ?? "", r.string("payload") ?? "",
+      r.string("queue") ?? "", r.int("priority") ?? 0, r.int("attempt") ?? 1,
+      r.int("max_attempts") ?? 1, r.int("timeout_ms") ?? 900_000, 0, 0,
+      r.string("unique_key"), r.string("trace") ?? ""))
+  }
+  jobs
+}
+
+// Runs one job, in its own process with its time limit, and records how
+// it went.
+private fn attempt(w: Worker, db: postgres.Conn, j: Job, done: Channel[Int]) {
+  let result: Channel[String] = channel(1)
+  let p = spawn run_handler(w.handlers, j, result)
+
+  let outcome = match p.wait_within(j.timeout_ms) {
+    none -> {
+      p.stop_with("timed out")
+      "failed:timed out after {j.timeout_ms} ms"
+    }
+    some(exit) -> match exit {
+      Finished -> result.receive_within(0) ?? "failed:the handler ended without an answer"
+      Crashed(message) -> "failed:crashed: {message}"
+      Stopped(reason) -> "failed:stopped: {reason}"
+    }
+  }
+
+  record(db, j, outcome) catch e {
+    // The database is gone: the job stays running, and is rescued later.
+    print("queue: couldn't record job {j.id}: {e.message}")
+  }
+  done.send(1)
+}
+
+// The handler, with the trace of the request that pushed the job.
+private fn run_handler(handlers: List[Handler], j: Job, result: Channel[String]) {
+  let parts = j.trace.split("/")
+  if parts.len() == 3 {
+    process.put("observe.trace", parts[0])
+    process.put("observe.span", parts[1])
+    process.put("observe.sampled", parts[2])
+  }
+
+  for h in handlers {
+    if h.kind == j.kind {
+      let run = h.run
+      match run(j) {
+        ok -> result.send("ok")
+        err(e) -> match e.kind {
+          // The input itself is wrong: no later try can fix it.
+          Invalid -> result.send("cancelled:{e.message}")
+          _ -> result.send("failed:{e.message}")
+        }
+      }
+      return
+    }
+  }
+  result.send("failed:no handler for `{j.kind}` in this worker")
+}
+
+// Saves how the attempt went: done, cancelled, tried again later, or dead.
+private fn record(db: postgres.Conn, j: Job, outcome: String) -> ! {
+  if outcome == "ok" {
+    db.exec(
+      """
+      update binx_jobs set state = 'done', finished_at = now(), last_error = null
+      where id = $1::bigint and state = 'running'
+      """,
+      ["{j.id}"],
+    )?
+    return
+  }
+
+  let cut = outcome.find(":") ?? 0
+  let how = outcome.slice(0, cut)
+  let message = outcome.slice(cut + 1, outcome.len())
+
+  // Cancelled and dead jobs are finished; any other failure waits.
+  var state = "ready"
+  if how == "cancelled" {
+    state = "cancelled"
+  } else if j.attempt >= j.max_attempts {
+    state = "dead"
+  }
+
+  if state != "ready" {
+    db.exec(
+      """
+      update binx_jobs set state = $3, finished_at = now(), last_error = $2
+      where id = $1::bigint and state = 'running'
+      """,
+      ["{j.id}", message, state],
+    )?
+    return
+  }
+
+  db.exec(
+    """
+    update binx_jobs set state = 'ready', last_error = $2,
+      run_at = now() + $3::bigint * interval '1 millisecond'
+    where id = $1::bigint and state = 'running'
+    """,
+    ["{j.id}", message, "{backoff(j.attempt)}"],
+  )?
+}
+
+// How long to wait before try `attempt + 1`: 15 s plus attempt⁴ s (as
+// Oban and Sidekiq do), plus up to a tenth more at random so jobs that
+// failed together don't all come back together.
+private fn backoff(attempt: Int) -> Int {
+  let a = if attempt > 20 { 20 } else { attempt }
+  let ms = (15 + a * a * a * a) * 1000
+  let r = crypto.random_bytes(2)
+  let spread = r.byte(0) * 256 + r.byte(1)
+  ms + ms / 10 * spread / 65535
+}
+
+// Notifications to the queue they're about.
+private fn forward(notes: Channel[postgres.Notification], queues: List[Served], wakes: List[Channel[Int]]) {
+  for n in notes {
+    var i = 0
+    while i < queues.len() {
+      if queues[i].name == n.payload {
+        wakes[i].send(1)
+      }
+      i += 1
+    }
+  }
+}
+
+// Every minute: jobs whose worker stopped answering are tried again (or
+// set aside), and old done jobs are removed.
+private fn housekeeping(w: Worker, db: postgres.Conn) {
+  while true {
+    rescue(db) catch e {
+      print("queue: couldn't rescue stuck jobs: {e.message}")
+    }
+    prune(db, w.keep_done_ms) catch e {
+      print("queue: couldn't remove old jobs: {e.message}")
+    }
+    time.sleep(60_000)
+  }
+}
+
+// Running jobs past their time limit and a minute more: their worker
+// stopped (a crash, a deploy). Gives how many.
+private fn rescue(db: postgres.Conn) -> Int! {
+  db.exec(
+    """
+    update binx_jobs set
+      state = case when attempt >= max_attempts then 'dead' else 'ready' end,
+      finished_at = case when attempt >= max_attempts then now() end,
+      last_error = 'its worker stopped while running it'
+    where state = 'running'
+      and started_at < now() - (timeout_ms + 60000) * interval '1 millisecond'
+    """,
+    [],
+  )
+}
+
+// Done and cancelled jobs older than `ms`. Gives how many.
+private fn prune(db: postgres.Conn, ms: Int) -> Int! {
+  db.exec(
+    """
+    delete from binx_jobs
+    where state in ('done', 'cancelled')
+      and finished_at < now() - $1::bigint * interval '1 millisecond'
+    """,
+    ["{ms}"],
+  )
+}
+
+// One schedule: at each minute it matches, pushes its job once, whatever
+// the number of workers.
+private fn schedule(w: Worker, db: postgres.Conn, s: Scheduled) {
+  var last = 0
+  while true {
+    let now = time.now()
+    last = tick(db, s, now, w.zone, last)
+    // Wakes just after the next minute starts.
+    time.sleep(60_000 - now.unix_ms() % 60_000 + 50)
+  }
+}
+
+// At `now`: pushes the job if this minute matches and wasn't done yet.
+// The minute is in the job's unique key, so other workers pushing the
+// same minute add nothing. Gives the minute handled.
+private fn tick(db: postgres.Conn, s: Scheduled, now: time.Time, zone: time.Zone, last: Int) -> Int {
+  let minute = now.unix() / 60
+  if minute == last or not s.rule.matches(now.in_zone(zone)) {
+    return last
+  }
+  let j = s.job.unique_by("cron:{s.job.kind}:{s.job.queue}:{minute}")
+  push(db, j) catch e {
+    print("queue: couldn't push the scheduled `{s.job.kind}`: {e.message}")
+  }
+  minute
+}
+
+// ================================================================ cron
+
+// A cron rule: the minutes, hours, days, months and weekdays it allows.
+type Cron {
+  minutes: List[Bool]    // 0 to 59
+  hours: List[Bool]      // 0 to 23
+  days: List[Bool]       // 1 to 31 (index 0 unused)
+  months: List[Bool]     // 1 to 12 (index 0 unused)
+  weekdays: List[Bool]   // 0 (Sunday) to 6
+  any_day: Bool          // the day field was `*`
+  any_weekday: Bool      // the weekday field was `*`
+
+  // Does this moment's minute match? As in cron, when both the day and
+  // the weekday are given, either one is enough.
+  fn matches(self, t: time.Time) -> Bool {
+    if not self.minutes[t.minute()] or not self.hours[t.hour()] or not self.months[t.month()] {
+      return false
+    }
+    let day = self.days[t.day()]
+    let weekday = self.weekdays[t.weekday() % 7]
+    if self.any_day and self.any_weekday {
+      return true
+    }
+    if self.any_day {
+      return weekday
+    }
+    if self.any_weekday {
+      return day
+    }
+    day or weekday
+  }
+}
+
+// Reads "minute hour day month weekday", each `*`, a number, a range
+// `1-5`, a step `*/15` or `1-30/2`, or a list of those `1,15,30`; or
+// one of @hourly, @daily, @weekly, @monthly, @yearly.
+private fn parse_cron(text: String) -> Cron! {
+  let t = match text.trim() {
+    "@hourly" -> "0 * * * *"
+    "@daily" -> "0 0 * * *"
+    "@midnight" -> "0 0 * * *"
+    "@weekly" -> "0 0 * * 0"
+    "@monthly" -> "0 0 1 * *"
+    "@yearly" -> "0 0 1 1 *"
+    "@annually" -> "0 0 1 1 *"
+    _ -> text.trim()
+  }
+
+  var parts: List[String] = []
+  for p in t.split(" ") {
+    if p != "" {
+      parts.push(p)
+    }
+  }
+  if parts.len() != 5 {
+    return Invalid("queue: a cron rule has 5 parts (minute hour day month weekday), got \"{text}\"")
+  }
+
+  let minutes = cron_field(parts[0], 0, 59, "minute")?
+  let hours = cron_field(parts[1], 0, 23, "hour")?
+  let days = cron_field(parts[2], 1, 31, "day")?
+  let months = cron_field(parts[3], 1, 12, "month")?
+  var weekdays = cron_field(parts[4], 0, 7, "weekday")?
+  if weekdays[7] {
+    weekdays[0] = true   // 7 is Sunday too
+  }
+  Cron(minutes, hours, days, months, weekdays, parts[2] == "*", parts[4] == "*")
+}
+
+// One field: which of `low` to `high` it allows (a list indexed from 0).
+private fn cron_field(field: String, low: Int, high: Int, name: String) -> List[Bool]! {
+  var allowed = List.filled(high + 1, false)
+  for item in field.split(",") {
+    var range = item
+    var step = 1
+    let slash = item.find("/") ?? -1
+    if slash >= 0 {
+      range = item.slice(0, slash)
+      step = item.slice(slash + 1, item.len()).to_int() ?? 0
+      if step < 1 {
+        return Invalid("queue: the {name} step in \"{item}\" must be a whole number of at least 1")
+      }
+    }
+
+    var from = low
+    var to = high
+    if range != "*" {
+      let dash = range.find("-") ?? -1
+      if dash >= 0 {
+        from = range.slice(0, dash).to_int() ?? -1
+        to = range.slice(dash + 1, range.len()).to_int() ?? -1
+      } else {
+        from = range.to_int() ?? -1
+        to = if slash >= 0 { high } else { from }
+      }
+    }
+    if from < low or to > high or from > to {
+      return Invalid("queue: \"{item}\" isn't a {name} from {low} to {high}")
+    }
+
+    var v = from
+    while v <= to {
+      allowed[v] = true
+      v += step
+    }
+  }
+  allowed
+}

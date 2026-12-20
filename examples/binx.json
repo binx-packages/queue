@@ -1,0 +1,7 @@
+{
+  "name": "queue_examples",
+  "dependencies": {
+    "queue": "..",
+    "postgres": "github.com/binx-packages/postgres@main"
+  }
+}

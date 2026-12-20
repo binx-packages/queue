@@ -1,0 +1,56 @@
+name: 🐞 Bug report
+description: "Something the queue package does wrong"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem with queue (background jobs on PostgreSQL). If it looks like a problem in BinX itself, report it in binx-lang/compiler instead.
+
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - macOS (Apple Silicon)
+        - Linux (ARM64)
+        - Linux (x86-64)
+        - The playground (browser)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: binx version
+      description: The output of `binx --version`.
+      placeholder: "binx 0.1.0 (editions 2026, 2027)"
+    validations:
+      required: true
+
+  - type: input
+    id: package
+    attributes:
+      label: queue version
+      description: The version in your binx.lock.
+    validations:
+      required: true
+
+  - type: textarea
+    id: program
+    attributes:
+      label: The smallest program that shows it
+      description: A short program, and a small input file if it needs one (or how to make it).
+      render: binx
+    validations:
+      required: true

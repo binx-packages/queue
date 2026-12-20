@@ -1,0 +1,35 @@
+# Every push and pull request runs the package's tests against a real
+# PostgreSQL, one job per version still supported, with 100% coverage
+# required (test.sh). Once a week too, so a new release of PostgreSQL or of
+# BinX that breaks something shows up even when nothing here changed.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+
+jobs:
+  postgres:
+    name: PostgreSQL ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["14", "15", "16", "17", "18"]
+    steps:
+      - uses: actions/checkout@v7
+
+      # BinX from its source, until it has releases to install.
+      - uses: actions/checkout@v7
+        with:
+          repository: binx-lang/compiler
+          path: .compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo build --release --manifest-path .compiler/Cargo.toml
+      - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
+
+      - run: PG_VERSION=${{ matrix.version }} ./test.sh

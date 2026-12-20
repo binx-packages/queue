@@ -19,11 +19,11 @@ fi
 
 version=${PG_VERSION:-17}
 name=binx-queue-test
-docker rm -f "$name" >/dev/null 2>&1 || true
+docker rm -fv "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" -p 127.0.0.1:55433:5432 \
   -e POSTGRES_USER=jobs -e POSTGRES_PASSWORD=jobs -e POSTGRES_DB=jobs \
   "postgres:$version-alpine" >/dev/null
-trap 'docker rm -f "$name" >/dev/null 2>&1' EXIT
+trap 'docker rm -fv "$name" >/dev/null 2>&1' EXIT
 i=0
 until docker exec "$name" pg_isready -q -h 127.0.0.1 -U jobs 2>/dev/null; do
   i=$((i + 1)); [ "$i" -gt 120 ] && { docker logs "$name"; exit 1; }

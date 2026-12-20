@@ -16,16 +16,12 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: platform
+  - type: textarea
+    id: report
     attributes:
-      label: Where does it happen?
-      multiple: true
-      options:
-        - macOS (Apple Silicon)
-        - Linux (ARM64)
-        - Linux (x86-64)
-        - The playground (browser)
+      label: Your setup
+      description: Paste the output of `binx report --info` (your system, binx and project), or say where it happens, like "the playground in Firefox".
+      render: markdown
     validations:
       required: true
 

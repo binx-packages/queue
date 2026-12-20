@@ -1,6 +1,6 @@
 # queue
 
-Background jobs for [BinX](https://github.com/binx-lang/compiler) that survive restarts: kept in PostgreSQL by default, in memory for tests, or in any store a backend package gives. Written in BinX.
+Background jobs for [BinX](https://github.com/binx-lang/compiler) that survive restarts: kept in PostgreSQL by default, in SQLite, in Redis ([queue-redis](https://github.com/binx-packages/queue-redis)), in memory for tests, or in any store a backend package gives. Written in BinX.
 
 ```sh
 binx add github.com/binx-packages/queue
@@ -88,6 +88,7 @@ A store is where jobs are kept. The code that pushes and runs jobs is the same w
 | `queue.on_sqlite(path)?` | A SQLite file: one program, or several on the same computer, with no server. Makes its tables if they aren't there, keeps a pool of 4 connections, and wakes this program's workers the moment a job is pushed (workers of other programs look on their timer). Two workers never take the same job: each claim is one statement, which SQLite runs whole under its write lock. |
 | `queue.sqlite(conn)` | The same tables, on a SQLite connection you hold: a pool, or a transaction's connection, to push with your data. |
 | `queue.memory()` | In the program's memory: for tests, scripts and programs that can lose their jobs when they stop. |
+| `queue_redis.on_redis(url)?` | Redis, Valkey or a Redis Cluster, from the [queue-redis](https://github.com/binx-packages/queue-redis) package: every change one Lua script, workers woken by pub/sub. |
 
 If your database changes go through migrations, put `queue.schema()` (the SQL as text) in one, or call `queue.install(conn)?`: both are safe to run again. The tables carry their version (as the comment on `binx_jobs`): when it's already current, `install` only reads it, so starting a hundred programs at once doesn't run a single `ALTER` or wait behind a long transaction. When the tables need making or updating, programs installing at the same moment take turns (an advisory lock per schema), so none fails because another just made a table.
 
@@ -451,6 +452,18 @@ fn test_my_store() -> ! {
 ```
 
 `check_store` checks every rule the workers rely on: claiming in order, uniqueness, finishing, retrying, listing, rescuing stuck jobs, waking, and locks and counters. A store that can't keep locks and counters can borrow them from another: `store.with_coord(other.coord ?? ...)`.
+
+### Stores on a message broker
+
+A broker (Amazon SQS, Beanstalkd, RabbitMQ, NATS JetStream) delivers messages; it doesn't keep a table of jobs. A store built on one runs workers fully, and proves it with `queue.check_broker(s)?`, which checks what a worker needs:
+
+- a job arrives whole: kind, payload, queue, tries, time limit and meta;
+- each queue keeps its own jobs, and delays are kept;
+- a job tried again comes back after its wait, its attempt counted (or given back), its errors and meta kept;
+- done and dead jobs don't come back;
+- a job whose worker stopped is given again once its time limit is over: the broker's own visibility timeout or time-to-run does what `rescue` does on a database.
+
+What a broker can't do, its store answers with Unavailable, and its guide says so: looking a job up (`queue.find`), listing jobs by state, keeping finished jobs, retrying a dead job by its id, and taking jobs strictly in order (SQS's standard queues don't promise it). Unique jobs, limits, batches and the other features that keep values need locks and counters: give the store a Redis or a database for them with `store.with_coord(...)`.
 
 
 ## Compared with other job queues

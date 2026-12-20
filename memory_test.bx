@@ -1,5 +1,25 @@
 import queue
+import time
 
 fn test_the_memory_store() -> ! {
   queue.check_store(queue.memory())
+}
+
+// The broker checks are a part of the store checks: a full store passes
+// them too.
+fn test_the_memory_store_passes_the_broker_checks() -> ! {
+  queue.check_broker(queue.memory())
+}
+
+// Two jobs due at the same moment, with the same priority: the one pushed
+// first (the lower id) runs first.
+fn test_jobs_due_together_run_in_the_order_pushed() -> ! {
+  let s = queue.memory()
+  let at = time.now().add_seconds(-1)
+  let a = queue.push(s, queue.job("k", "a").at(at))?
+  let b = queue.push(s, queue.job("k", "b").at(at))?
+  let claim = s.claim
+  let got = claim("default", 2)?
+  assert_eq(got[0].id, a)
+  assert_eq(got[1].id, b)
 }

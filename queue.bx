@@ -4221,6 +4221,168 @@ fn check_store(s: Store) -> ! {
 }
 
 /*
+  Checks a store built on a message broker (SQS, Beanstalkd, RabbitMQ,
+  NATS JetStream): what a worker needs from it. A broker delivers
+  messages; it doesn't keep a table of jobs. So this checks less than
+  `check_store`:
+
+    - a job arrives whole: kind, payload, queue, tries, time limit, meta
+    - each queue's jobs stay in their queue, delays are kept
+    - a job tried again comes back with its attempt counted (or given
+      back), its errors and meta kept, after its wait
+    - done and dead jobs don't come back
+    - a job whose worker stops is given again once its time limit is over
+      (the broker's own visibility timeout or time-to-run)
+
+  and leaves out what a broker can't do: looking a job up, listing jobs by
+  state, keeping finished ones, retrying a dead one by its id, and taking
+  jobs strictly in order (SQS's standard queues don't). A broker store
+  answers those with Unavailable, said in its guide.
+
+    fn test_my_broker() -> ! {
+      queue.check_broker(my_broker.store(url)?)
+    }
+
+  Brokers may hand a message out a moment after it's sent: claims are
+  tried for a few seconds before a job counts as missing.
+*/
+fn check_broker(s: Store) -> ! {
+  let p = "check-{crypto.random_bytes(4).hex()}"
+  broker_arrives_whole(s, "{p}-a")?
+  broker_queues_and_delays(s, "{p}-b")?
+  broker_retries(s, "{p}-c")?
+  broker_done_and_dead(s, "{p}-d")?
+  broker_redelivers(s, "{p}-e")?
+  check_wake(s, "{p}-f")?
+}
+
+// Claims until `n` jobs came or `ms` passed (brokers deliver a moment late).
+// Rescue is asked each time, as workers do: a broker answers 0 (it gives
+// stuck jobs again itself), a database store takes them back.
+private fn claim_within(s: Store, q: String, n: Int, ms: Int) -> List[Job]! {
+  let claim = s.claim
+  let rescue = s.rescue
+  var got: List[Job] = []
+  let until = time.now_ms() + ms
+  while got.len() < n and time.now_ms() < until {
+    let _ = rescue(0)?
+    for j in claim(q, n - got.len())? {
+      got.push(j)
+    }
+    if got.len() < n {
+      time.sleep(50)
+    }
+  }
+  got
+}
+
+private fn broker_arrives_whole(s: Store, q: String) -> ! {
+  var j = job("check", "héllo, Montréal").on_queue(q).tries(4).with_timeout(5_000)
+  j.meta["chain"] = "[]"
+  let id = push(s, j)?
+  expect_true("a pushed job's id is positive", id > 0)
+
+  let got = claim_within(s, q, 1, 5_000)?
+  expect_int("the job arrives", got.len(), 1)
+  expect_int("its id", got[0].id, id)
+  expect("its kind", got[0].kind, "check")
+  expect("its payload", got[0].payload, "héllo, Montréal")
+  expect("its queue", got[0].queue, q)
+  expect_int("its attempt", got[0].attempt, 1)
+  expect_int("its tries", got[0].max_attempts, 4)
+  expect_int("its time limit", got[0].timeout_ms, 5_000)
+  expect("its meta", got[0].meta["chain"] ?? "(none)", "[]")
+  let finish = s.finish
+  finish(got[0], Finish("done", "", 0, true, 0, ""))?
+
+  let ids = push_all(s, [job("check", "1").on_queue(q), job("check", "2").on_queue(q)])?
+  expect_int("push_all gives an id per job", ids.len(), 2)
+  expect_true("push_all's ids differ", ids[0] != ids[1])
+  let both = claim_within(s, q, 2, 5_000)?
+  expect_int("both arrive", both.len(), 2)
+  for b in both {
+    finish(b, Finish("done", "", 0, true, 0, ""))?
+  }
+}
+
+private fn broker_queues_and_delays(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let _ = push(s, job("check", "elsewhere").on_queue("{q}-other"))?
+  let pushed = time.now_ms()
+  let later = push(s, job("check", "later").on_queue(q).delay(1_000))?
+  expect_int("a delayed job isn't taken at once", claim(q, 10)?.len(), 0)
+
+  let got = claim_within(s, q, 1, 10_000)?
+  expect_int("the delayed job comes", got.len(), 1)
+  expect_int("it's the delayed one, not another queue's", got[0].id, later)
+  expect_true("not before its time", time.now_ms() - pushed >= 900)
+  finish(got[0], Finish("done", "", 0, true, 0, ""))?
+
+  let other = claim_within(s, "{q}-other", 1, 5_000)?
+  expect_int("the other queue keeps its job", other.len(), 1)
+  finish(other[0], Finish("done", "", 0, true, 0, ""))?
+}
+
+private fn broker_retries(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let id = push(s, job("check", "x").on_queue(q).tries(5))?
+  var j = claim_within(s, q, 1, 5_000)? [0]
+
+  // Tried again now: back, its attempt goes on, errors and meta kept.
+  j.meta["seen"] = "1"
+  finish(j, Finish("ready", "first failure", 0, true, 1, ""))?
+  j = claim_within(s, q, 1, 5_000)? [0]
+  expect_int("the same job", j.id, id)
+  expect_int("the second attempt", j.attempt, 2)
+  expect_int("its errors are kept", j.exceptions, 1)
+  expect("meta given at the end is kept", j.meta["seen"] ?? "", "1")
+
+  // Not counted: the attempt is given back.
+  finish(j, Finish("ready", "snoozed", 0, false, 1, ""))?
+  j = claim_within(s, q, 1, 5_000)? [0]
+  expect_int("an attempt not counted is given back", j.attempt, 2)
+
+  // Later: not before its wait.
+  let at = time.now_ms()
+  finish(j, Finish("ready", "later", 1_000, true, 1, ""))?
+  expect_int("not at once", claim(q, 1)?.len(), 0)
+  j = claim_within(s, q, 1, 10_000)? [0]
+  expect_true("after its wait", time.now_ms() - at >= 900)
+  expect_int("the third attempt", j.attempt, 3)
+  finish(j, Finish("done", "", 0, true, 1, ""))?
+}
+
+private fn broker_done_and_dead(s: Store, q: String) -> ! {
+  let finish = s.finish
+  let _ = push(s, job("check", "done").on_queue(q))?
+  let _ = push(s, job("check", "dead").on_queue(q))?
+  let got = claim_within(s, q, 2, 5_000)?
+  expect_int("both arrive", got.len(), 2)
+  finish(got[0], Finish("done", "", 0, true, 0, "42 rows"))?
+  finish(got[1], Finish("dead", "gone", 0, true, 1, ""))?
+  expect_int("done and dead jobs don't come back", claim_within(s, q, 1, 1_500)?.len(), 0)
+}
+
+private fn broker_redelivers(s: Store, q: String) -> ! {
+  let finish = s.finish
+  let id = push(s, job("check", "lost").on_queue(q).tries(3).with_timeout(1_000))?
+  let first = claim_within(s, q, 1, 5_000)? [0]
+
+  // Its worker stopped: the broker gives it again after its time limit.
+  let again = claim_within(s, q, 1, 15_000)?
+  expect_int("a job whose worker stopped comes back", again.len(), 1)
+  expect_int("the same job", again[0].id, id)
+  expect_int("its attempt counted", again[0].attempt, 2)
+
+  // The first worker, late, finishing: nothing breaks, nothing changes.
+  finish(first, Finish("done", "", 0, true, 0, ""))?
+  finish(again[0], Finish("done", "", 0, true, 0, ""))?
+  expect_int("then it's gone", claim_within(s, q, 1, 1_500)?.len(), 0)
+}
+
+/*
   Times are the wall clock's (Unix ms), as `at()` gives them: a job due a
   minute ago runs now, one due in a minute doesn't yet, and its run_at is
   within a few seconds of the moment asked. A store measuring with

@@ -30,7 +30,7 @@ body:
     attributes:
       label: binx version
       description: The output of `binx --version`.
-      placeholder: "binx 0.1.0 (editions 2026, 2027)"
+      placeholder: "binx 0.1.0 (edition 2027)"
     validations:
       required: true
 

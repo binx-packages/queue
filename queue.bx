@@ -4012,7 +4012,7 @@ private fn board(s: Store, prefix: String, r: http.Request) -> http.Response! {
 }
 
 private fn json_response(body: String) -> http.Response {
-  http.Response(200, "application/json", body, [])
+  http.Response(code: 200, content_type: "application/json", body: body, headers: [])
 }
 
 // "state=dead&queue=emails" as a map (values decoded).

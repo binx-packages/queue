@@ -4328,12 +4328,12 @@ private fn broker_retries(s: Store, q: String) -> ! {
   let claim = s.claim
   let finish = s.finish
   let id = push(s, job("check", "x").on_queue(q).tries(5))?
-  var j = claim_within(s, q, 1, 5_000)? [0]
+  var j = claim_within(s, q, 1, 5_000)?[0]
 
   // Tried again now: back, its attempt goes on, errors and meta kept.
   j.meta["seen"] = "1"
   finish(j, Finish("ready", "first failure", 0, true, 1, ""))?
-  j = claim_within(s, q, 1, 5_000)? [0]
+  j = claim_within(s, q, 1, 5_000)?[0]
   expect_int("the same job", j.id, id)
   expect_int("the second attempt", j.attempt, 2)
   expect_int("its errors are kept", j.exceptions, 1)
@@ -4341,14 +4341,14 @@ private fn broker_retries(s: Store, q: String) -> ! {
 
   // Not counted: the attempt is given back.
   finish(j, Finish("ready", "snoozed", 0, false, 1, ""))?
-  j = claim_within(s, q, 1, 5_000)? [0]
+  j = claim_within(s, q, 1, 5_000)?[0]
   expect_int("an attempt not counted is given back", j.attempt, 2)
 
   // Later: not before its wait.
   let at = time.now_ms()
   finish(j, Finish("ready", "later", 1_000, true, 1, ""))?
   expect_int("not at once", claim(q, 1)?.len(), 0)
-  j = claim_within(s, q, 1, 10_000)? [0]
+  j = claim_within(s, q, 1, 10_000)?[0]
   expect_true("after its wait", time.now_ms() - at >= 900)
   expect_int("the third attempt", j.attempt, 3)
   finish(j, Finish("done", "", 0, true, 1, ""))?
@@ -4368,7 +4368,7 @@ private fn broker_done_and_dead(s: Store, q: String) -> ! {
 private fn broker_redelivers(s: Store, q: String) -> ! {
   let finish = s.finish
   let id = push(s, job("check", "lost").on_queue(q).tries(3).with_timeout(1_000))?
-  let first = claim_within(s, q, 1, 5_000)? [0]
+  let first = claim_within(s, q, 1, 5_000)?[0]
 
   // Its worker stopped: the broker gives it again after its time limit.
   let again = claim_within(s, q, 1, 15_000)?
@@ -4508,7 +4508,7 @@ private fn check_finish(s: Store, q: String) -> ! {
   let touch = s.touch
   let id = push(s, job("check", "x").on_queue(q))?
 
-  var j = claim(q, 1)? [0]
+  var j = claim(q, 1)?[0]
   touch(id, "half way")?
   expect("progress is kept", found(s, id)?.progress, "half way")
 
@@ -4519,13 +4519,13 @@ private fn check_finish(s: Store, q: String) -> ! {
   expect("tried again: ready", st.state, "ready")
   expect("its error", st.last_error, "first failure")
   expect("meta given at the end is kept", st.meta["seen"] ?? "", "1")
-  j = claim(q, 1)? [0]
+  j = claim(q, 1)?[0]
   expect_int("the second attempt", j.attempt, 2)
   expect_int("its errors are kept", j.exceptions, 1)
 
   // Not counted: the attempt is given back.
   finish(j, Finish("ready", "snoozed", 0, false, 1, ""))?
-  j = claim(q, 1)? [0]
+  j = claim(q, 1)?[0]
   expect_int("an attempt not counted is given back", j.attempt, 2)
 
   // Later: not claimable yet.
@@ -4534,7 +4534,7 @@ private fn check_finish(s: Store, q: String) -> ! {
 
   // Done, with a result; finishing again changes nothing.
   let id2 = push(s, job("check", "y").on_queue("{q}-2"))?
-  let k = claim("{q}-2", 1)? [0]
+  let k = claim("{q}-2", 1)?[0]
   finish(k, Finish("done", "", 0, true, 0, "42 rows"))?
   finish(k, Finish("dead", "late", 0, true, 1, ""))?
   let done = found(s, id2)?
@@ -4555,7 +4555,7 @@ private fn check_changes(s: Store, q: String) -> ! {
   expect("retried: ready", again.state, "ready")
   expect_int("from its first try", again.attempt, 0)
 
-  let j = claim(q, 1)? [0]
+  let j = claim(q, 1)?[0]
   expect_true("a running job isn't cancelled", not change(a, "cancel")?)
   expect_true("a running job isn't deleted", not change(a, "delete")?)
   expect_true("a running job isn't retried", not change(a, "retry")?)
@@ -4580,7 +4580,7 @@ private fn check_lists(s: Store, q: String) -> ! {
   let a = push(s, job("check", "a").on_queue(q))?
   let b = push(s, job("check", "b").on_queue(q))?
   let c = push(s, job("check", "c").on_queue(q))?
-  let j = claim(q, 1)? [0]
+  let j = claim(q, 1)?[0]
   finish(j, Finish("dead", "gone", 0, true, 1, ""))?
 
   let ready = list(s, "ready", q, 10)?
@@ -4589,7 +4589,7 @@ private fn check_lists(s: Store, q: String) -> ! {
   expect_int("then", ready[1].id, c)
   expect_int("at most n", list(s, "", q, 2)?.len(), 2)
   expect_int("every state", list(s, "", q, 10)?.len(), 3)
-  expect_int("the dead one", list(s, "dead", q, 10)? [0].id, a)
+  expect_int("the dead one", list(s, "dead", q, 10)?[0].id, a)
 
   let all = counts(s)?
   expect_int("counts: ready", all["{q}/ready"] ?? 0, 2)
@@ -4615,7 +4615,7 @@ private fn check_rescue_and_prune(s: Store, q: String) -> ! {
   expect("its error says why", ra.last_error, "its worker stopped while running it")
   expect("one out of tries is dead", found(s, b)?.state, "dead")
 
-  let j = claim(q, 1)? [0]
+  let j = claim(q, 1)?[0]
   finish(j, Finish("done", "", 0, true, 0, ""))?
   time.sleep(30)
   expect_true("old done jobs go", prune(10)? >= 1)

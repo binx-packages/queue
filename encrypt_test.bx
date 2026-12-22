@@ -73,7 +73,7 @@ fn test_payloads_are_sealed_and_opened() -> ! {
 
   // Read through the key: as pushed.
   assert_eq(raw_of(s, id)?.payload, "card 4111 1111 1111 1111")
-  assert_eq(queue.list(s, "ready", "", 10)? [0].payload, "card 4111 1111 1111 1111")
+  assert_eq(queue.list(s, "ready", "", 10)?[0].payload, "card 4111 1111 1111 1111")
 
   // Sealed twice, the same text gives different bytes (a nonce each time).
   let id2 = queue.push(s, queue.job("charge", "card 4111 1111 1111 1111"))

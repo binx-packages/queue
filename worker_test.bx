@@ -368,7 +368,7 @@ fn seen(log: String) -> String {
   var out: List[String] = []
   var more = true
   while more {
-    match ch.receive_within(0) {
+    match ch.receive_within(0).value() {
       some(x) -> out.push(x)
       none -> more = false
     }
@@ -1074,8 +1074,8 @@ fn test_two_watchers_one_stopped() -> ! {
   let stop = a.stop
   stop()
   queue.push(s, queue.job("x", "").on_queue("q"))
-  assert_eq(b.ch.receive_within(1000) ?? "", "q")
-  assert_eq(a.ch.receive_within(0) ?? "closed", "closed")
+  assert_eq(b.ch.receive_within(1000).value() ?? "", "q")
+  assert_eq(a.ch.receive_within(0).value() ?? "closed", "closed")
 }
 
 fn test_a_paused_queue_in_a_running_worker() -> ! {

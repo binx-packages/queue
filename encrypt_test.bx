@@ -44,7 +44,7 @@ fn seen(log: String) -> String {
   var out: List[String] = []
   var more = true
   while more {
-    match ch.receive_within(0) {
+    match ch.receive_within(0).value() {
       some(x) -> out.push(x)
       none -> more = false
     }

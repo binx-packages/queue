@@ -3,5 +3,10 @@
   "license": "Apache-2.0",
   "dependencies": {
     "postgres": "github.com/binx-packages/postgres@main"
+  },
+  "permissions": {
+    "postgres": [
+      "network"
+    ]
   }
 }

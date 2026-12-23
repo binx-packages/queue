@@ -570,11 +570,11 @@ fn memory() -> Store {
     fn(key: String, ms: Int) -> Bool! { ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.lock(key, ms, r) }) },
     fn(key: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.forget(key) }) },
     fn(key: String, by: Int, ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.add(key, by, ms, r) }) },
-    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[String?]) -> Mem { m.get(key, r) }) },
+    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[TextReply]) -> Mem { m.get(key, r) }) },
     fn(key: String, value: String, ms: Int) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.set(key, value, ms) }) },
     fn(key: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.forget(key) }) },
     fn(key: String, value: String, ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.append(key, value, ms, r) }) },
-    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[String?]) -> Mem { m.shift(key, r) }) },
+    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[TextReply]) -> Mem { m.shift(key, r) }) },
     fn(key: String) -> List[String]! { ask_texts(box, fn(m: Mem, r: Channel[List[String]]) -> Mem { m.take(key, r) }) },
   )
 
@@ -584,7 +584,7 @@ fn memory() -> Store {
     fn(name: String, n: Int) -> List[Job]! { ask_jobs(box, fn(m: Mem, r: Channel[List[Job]]) -> Mem { m.claim(name, n, r) }) },
     fn(j: Job, f: Finish) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.finish(j, f) }) },
     fn(id: Int, progress: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.touch(id, progress) }) },
-    fn(id: Int) -> Stored?! { ask_found(box, fn(m: Mem, r: Channel[Stored?]) -> Mem { m.find(id, r) }) },
+    fn(id: Int) -> Stored?! { ask_found(box, fn(m: Mem, r: Channel[StoredReply]) -> Mem { m.find(id, r) }) },
     fn(state: String, name: String, n: Int) -> List[Stored]! { ask_stored(box, fn(m: Mem, r: Channel[List[Stored]]) -> Mem { m.list(state, name, n, r) }) },
     fn(id: Int, what: String) -> Bool! {
     if not listed(["retry", "cancel", "delete"], what) {
@@ -631,13 +631,20 @@ private fn ask_int(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Int]) -> Mem
   r.receive() ?? 0
 }
 
-private fn ask_text(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[String?]) -> Mem) -> String?! {
-  let r: Channel[String?] = channel(1)
+// Answers that may be "there's none": a channel can't carry a bare `none`.
+type TextReply {
+  value: String?
+}
+
+type StoredReply {
+  job: Stored?
+}
+
+private fn ask_text(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[TextReply]) -> Mem) -> String?! {
+  let r: Channel[TextReply] = channel(1)
   box.send(fn(m: Mem) -> Mem { f(m, r) })
-  match r.receive() {
-    some(v) -> v
-    none -> none
-  }
+  let reply = r.receive() ?? TextReply(none)
+  reply.value
 }
 
 private fn ask_texts(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[String]]) -> Mem) -> List[String]! {
@@ -658,13 +665,11 @@ private fn ask_jobs(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Job]])
   r.receive() ?? []
 }
 
-private fn ask_found(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Stored?]) -> Mem) -> Stored?! {
-  let r: Channel[Stored?] = channel(1)
+private fn ask_found(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[StoredReply]) -> Mem) -> Stored?! {
+  let r: Channel[StoredReply] = channel(1)
   box.send(fn(m: Mem) -> Mem { f(m, r) })
-  match r.receive() {
-    some(v) -> v
-    none -> none
-  }
+  let reply = r.receive() ?? StoredReply(none)
+  reply.job
 }
 
 private fn ask_stored(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Stored]]) -> Mem) -> List[Stored]! {
@@ -850,10 +855,10 @@ type Mem {
     m
   }
 
-  fn find(self, id: Int, r: Channel[Stored?]) -> Mem {
+  fn find(self, id: Int, r: Channel[StoredReply]) -> Mem {
     match self.jobs[id] {
-      some(rec) -> r.send(rec.stored())
-      none -> r.send(none)
+      some(rec) -> r.send(StoredReply(rec.stored()))
+      none -> r.send(StoredReply(none))
     }
     self
   }
@@ -1033,10 +1038,10 @@ type Mem {
     m
   }
 
-  fn get(self, key: String, r: Channel[String?]) -> Mem {
+  fn get(self, key: String, r: Channel[TextReply]) -> Mem {
     match self.live(key) {
-      some(k) -> r.send(k.value)
-      none -> r.send(none)
+      some(k) -> r.send(TextReply(k.value))
+      none -> r.send(TextReply(none))
     }
     self
   }
@@ -1062,17 +1067,17 @@ type Mem {
     m
   }
 
-  fn shift(self, key: String, r: Channel[String?]) -> Mem {
+  fn shift(self, key: String, r: Channel[TextReply]) -> Mem {
     var m = self
     match m.live(key) {
-      none -> r.send(none)
+      none -> r.send(TextReply(none))
       some(k) -> {
         if k.items.len() == 0 {
-          r.send(none)
+          r.send(TextReply(none))
           return m
         }
         var x = k
-        r.send(k.items[0])
+        r.send(TextReply(k.items[0]))
         x.items = rest_of(k.items)
         m.kv[key] = x
       }
@@ -3283,7 +3288,7 @@ private fn fetch(w: Worker, q: Served, wake: Channel[Int], quit: Channel[Int]) {
     }
 
     // Asked to stop: no more jobs; the running ones get until the end.
-    match quit.receive_within(0) {
+    match quit.receive_within(0).value() {
       some(ms) -> {
         let until = time.now_ms() + ms
         while busy > 0 and time.now_ms() < until {
@@ -3350,7 +3355,7 @@ private fn wait_for(wake: Channel[Int], done: Channel[Int], quit: Channel[Int], 
       done.send(1)
       return
     }
-    match quit.receive_within(0) {
+    match quit.receive_within(0).value() {
       some(n) -> {
         quit.send(n)
         return
@@ -3365,7 +3370,7 @@ private fn wait_for(wake: Channel[Int], done: Channel[Int], quit: Channel[Int], 
 
 // Did a message arrive on `ch` within `ms`?
 private fn got_one(ch: Channel[Int], ms: Int) -> Bool {
-  match ch.receive_within(ms) {
+  match ch.receive_within(ms).value() {
     some(_) -> true
     none -> false
   }
@@ -3445,7 +3450,7 @@ private fn attempt(w: Worker, j: Job, done: Channel[Int]) {
         }
       }
       some(exit) -> match exit {
-        Finished -> result.receive_within(0) ?? Outcome("failed", "the handler ended without an answer", 0, "")
+        Finished -> result.receive_within(0).value() ?? Outcome("failed", "the handler ended without an answer", 0, "")
         Crashed(message) -> Outcome("failed", "crashed: {message}", 0, "")
         Stopped(reason) -> Outcome("failed", "stopped: {reason}", 0, "")
       }
@@ -4633,7 +4638,7 @@ private fn check_wake(s: Store, q: String) -> ! {
     some(w) -> {
       let _ = push(s, job("check", "w").on_queue("{q}-other"))?
       let _ = push(s, job("check", "w").on_queue(q))?
-      let got = w.ch.receive_within(5000) ?? "(nothing)"
+      let got = w.ch.receive_within(5000).value() ?? "(nothing)"
       expect("a push wakes its queue's workers", got, q)
       let stop = w.stop
       stop()

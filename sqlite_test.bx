@@ -207,7 +207,7 @@ fn test_watchers_stop_alone_and_with_the_store() -> ! {
   let stop_first = first.stop
   stop_first()
   queue.push(s, queue.job("ok", "").on_queue("shared"))?
-  assert_eq(second.ch.receive_within(5_000) ?? "nothing", "shared")
+  assert_eq(second.ch.receive_within(5_000).value() ?? "nothing", "shared")
   closed(s)
-  assert_eq(second.ch.receive_within(5_000) ?? "closed", "closed")
+  assert_eq(second.ch.receive_within(5_000).value() ?? "closed", "closed")
 }

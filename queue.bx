@@ -587,20 +587,20 @@ fn memory() -> Store {
     fn(id: Int) -> Stored?! { ask_found(box, fn(m: Mem, r: Channel[StoredReply]) -> Mem { m.find(id, r) }) },
     fn(state: String, name: String, n: Int) -> List[Stored]! { ask_stored(box, fn(m: Mem, r: Channel[List[Stored]]) -> Mem { m.list(state, name, n, r) }) },
     fn(id: Int, what: String) -> Bool! {
-    if not listed(["retry", "cancel", "delete"], what) {
-      return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
-    }
-    ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.change(id, what, r) })
-  },
+      if not listed(["retry", "cancel", "delete"], what) {
+        return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+      }
+      ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.change(id, what, r) })
+    },
     fn(name: String, state: String) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.clear(name, state, r) }) },
     fn() -> Map[String, Int]! { ask_counts(box, fn(m: Mem, r: Channel[Map[String, Int]]) -> Mem { m.counts(r) }) },
     fn(grace: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.rescue(grace, r) }) },
     fn(ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.prune(ms, r) }) },
     fn(names: List[String]) -> Wake?! {
-    let ch: Channel[String] = channel()
-    let id = ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.watch(names, ch, r) })?
-    Wake(ch, fn() { mem_do(box, fn(m: Mem) -> Mem { m.unwatch(id) }) catch _ {} })
-  },
+      let ch: Channel[String] = channel()
+      let id = ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.watch(names, ch, r) })?
+      Wake(ch, fn() { mem_do(box, fn(m: Mem) -> Mem { m.unwatch(id) }) catch _ {} })
+    },
     c,
     fn() {},
   )
@@ -1320,24 +1320,24 @@ private fn pg_stored(r: postgres.Row) -> Stored {
 private fn postgres_store(db: postgres.Conn, url: String) -> Store {
   let c = Coord(
     fn(key: String, ms: Int) -> Bool! {
-    let rows = db.query(
-      """
+      let rows = db.query(
+        """
         insert into binx_queue_kv (key, value, expires_at)
         values ($1, 'locked', case when $2::bigint > 0 then now() + $2::bigint * interval '1 millisecond' end)
         on conflict (key) do update set value = 'locked', items = '[]', expires_at = excluded.expires_at
           where binx_queue_kv.expires_at is not null and binx_queue_kv.expires_at <= now()
         returning key
         """,
-      [key, "{ms}"],
-    )?
-    rows.len() == 1
-  },
+        [key, "{ms}"],
+      )?
+      rows.len() == 1
+    },
     fn(key: String) -> ! {
-    let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
-  },
+      let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
+    },
     fn(key: String, by: Int, ms: Int) -> Int! {
-    let row = db.one(
-      """
+      let row = db.one(
+        """
         insert into binx_queue_kv as kv (key, value, expires_at)
         values ($1, $2, case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
         on conflict (key) do update set
@@ -1347,36 +1347,36 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
                             then excluded.expires_at else kv.expires_at end
         returning value
         """,
-      [key, "{by}", "{ms}"],
-    )?
-    (row.string("value") ?? "0").to_int() ?? 0
-  },
+        [key, "{by}", "{ms}"],
+      )?
+      (row.string("value") ?? "0").to_int() ?? 0
+    },
     fn(key: String) -> String?! {
-    let rows = db.query(
-      "select value from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now())",
-      [key],
-    )?
-    if rows.len() == 0 {
-      return none
-    }
-    rows[0].string("value")
-  },
+      let rows = db.query(
+        "select value from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now())",
+        [key],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("value")
+    },
     fn(key: String, value: String, ms: Int) -> ! {
-    let _ = db.exec(
-      """
+      let _ = db.exec(
+        """
         insert into binx_queue_kv (key, value, expires_at)
         values ($1, $2, case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
         on conflict (key) do update set value = excluded.value, items = '[]', expires_at = excluded.expires_at
         """,
-      [key, value, "{ms}"],
-    )?
-  },
+        [key, value, "{ms}"],
+      )?
+    },
     fn(key: String) -> ! {
-    let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
-  },
+      let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
+    },
     fn(key: String, value: String, ms: Int) -> Int! {
-    let row = db.one(
-      """
+      let row = db.one(
+        """
         insert into binx_queue_kv as kv (key, items, expires_at)
         values ($1, jsonb_build_array($2::text),
                 case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
@@ -1387,13 +1387,13 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
                             then excluded.expires_at else kv.expires_at end
         returning jsonb_array_length(items) as n
         """,
-      [key, value, "{ms}"],
-    )?
-    row.int("n") ?? 0
-  },
+        [key, value, "{ms}"],
+      )?
+      row.int("n") ?? 0
+    },
     fn(key: String) -> String?! {
-    let rows = db.query(
-      """
+      let rows = db.query(
+        """
         with old as (
           select items->>0 as first from binx_queue_kv
           where key = $1 and (expires_at is null or expires_at > now()) and jsonb_array_length(items) > 0
@@ -1402,24 +1402,24 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
         update binx_queue_kv set items = items - 0 from old where key = $1
         returning old.first
         """,
-      [key],
-    )?
-    if rows.len() == 0 {
-      return none
-    }
-    rows[0].string("first")
-  },
+        [key],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("first")
+    },
     fn(key: String) -> List[String]! {
-    let rows = db.query(
-      "delete from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now()) returning items::text as items",
-      [key],
-    )?
-    if rows.len() == 0 {
-      return []
-    }
-    let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
-    items ?? []
-  },
+      let rows = db.query(
+        "delete from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now()) returning items::text as items",
+        [key],
+      )?
+      if rows.len() == 0 {
+        return []
+      }
+      let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
+      items ?? []
+    },
   )
 
   Store(
@@ -1428,52 +1428,52 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
     fn(name: String, n: Int) -> List[Job]! { pg_claim(db, name, n) },
     fn(j: Job, f: Finish) -> ! { pg_finish(db, j, f) },
     fn(id: Int, progress: String) -> ! {
-    let _ = db.exec("update binx_jobs set progress = $2 where id = $1::bigint", ["{id}", progress])?
-  },
+      let _ = db.exec("update binx_jobs set progress = $2 where id = $1::bigint", ["{id}", progress])?
+    },
     fn(id: Int) -> Stored?! {
-    let rows = db.query("select {COLUMNS} from binx_jobs where id = $1::bigint", ["{id}"])?
-    if rows.len() == 0 {
-      return none
-    }
-    pg_stored(rows[0])
-  },
+      let rows = db.query("select {COLUMNS} from binx_jobs where id = $1::bigint", ["{id}"])?
+      if rows.len() == 0 {
+        return none
+      }
+      pg_stored(rows[0])
+    },
     fn(state: String, name: String, n: Int) -> List[Stored]! {
-    let rows = db.query(
-      """
+      let rows = db.query(
+        """
         select {COLUMNS} from binx_jobs
         where ($1 = '' or state = $1) and ($2 = '' or queue = $2)
         order by id limit $3::int
         """,
-      [state, name, "{n}"],
-    )?
-    var out: List[Stored] = []
-    for r in rows {
-      out.push(pg_stored(r))
-    }
-    out
-  },
+        [state, name, "{n}"],
+      )?
+      var out: List[Stored] = []
+      for r in rows {
+        out.push(pg_stored(r))
+      }
+      out
+    },
     fn(id: Int, what: String) -> Bool! { pg_change(db, id, what) },
     fn(name: String, state: String) -> Int! {
-    db.exec(
-      """
+      db.exec(
+        """
         delete from binx_jobs
         where ($1 = '' or queue = $1)
           and (case when $2 = '' then state <> 'running' else state = $2 end)
         """,
-      [name, state],
-    )
-  },
+        [name, state],
+      )
+    },
     fn() -> Map[String, Int]! {
-    let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
-    var out: Map[String, Int] = {}
-    for r in rows {
-      out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
-    }
-    out
-  },
+      let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+      var out: Map[String, Int] = {}
+      for r in rows {
+        out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+      }
+      out
+    },
     fn(grace: Int) -> Int! {
-    db.exec(
-      """
+      db.exec(
+        """
         update binx_jobs set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
           finished_at = case when attempt >= max_attempts then now() end,
@@ -1483,29 +1483,29 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
         where state = 'running'
           and started_at < now() - (timeout_ms + $1::bigint) * interval '1 millisecond'
         """,
-      ["{grace}"],
-    )
-  },
+        ["{grace}"],
+      )
+    },
     fn(ms: Int) -> Int! {
-    db.exec(
-      """
+      db.exec(
+        """
         delete from binx_jobs
         where state in ('done', 'cancelled')
           and finished_at < now() - $1::bigint * interval '1 millisecond'
         """,
-      ["{ms}"],
-    )
-  },
+        ["{ms}"],
+      )
+    },
     fn(names: List[String]) -> Wake?! {
-    if url == "" {
-      return none
-    }
-    let l = postgres.listen(url, ["binx_jobs"])?
-    let out: Channel[String] = channel()
-    spawn pg_forward(l, names, out)
-    // Stopping the listener closes its notes, which ends pg_forward.
-    Wake(out, fn() { l.stop() })
-  },
+      if url == "" {
+        return none
+      }
+      let l = postgres.listen(url, ["binx_jobs"])?
+      let out: Channel[String] = channel()
+      spawn pg_forward(l, names, out)
+      // Stopping the listener closes its notes, which ends pg_forward.
+      Wake(out, fn() { l.stop() })
+    },
     c,
     fn() {},
   )
@@ -1546,7 +1546,7 @@ private fn pg_push(db: postgres.Conn, jobs: List[Job]) -> List[Int]! {
       returning id
       """,
       [j.queue, j.kind, j.payload, "{j.priority}", "{j.max_attempts}", "{j.timeout_ms}",
-      "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace, options_of(j), "{j.unique_for_ms}"],
+        "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace, options_of(j), "{j.unique_for_ms}"],
     )?
 
     if rows.len() == 0 {
@@ -1799,25 +1799,25 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
 
   let c = Coord(
     fn(key: String, ms: Int) -> Bool! {
-    let now = time.now().unix_ms()
-    let rows = db.query_with(
-      """
+      let now = time.now().unix_ms()
+      let rows = db.query_with(
+        """
         insert into binx_queue_kv (key, value, expires_at) values (?1, 'locked', ?2)
         on conflict (key) do update set value = 'locked', items = '[]', expires_at = excluded.expires_at
           where binx_queue_kv.expires_at is not null and binx_queue_kv.expires_at <= ?3
         returning key
         """,
-      [text_value(key), sq_expiry(now, ms), int_value(now)],
-    )?
-    rows.len() == 1
-  },
+        [text_value(key), sq_expiry(now, ms), int_value(now)],
+      )?
+      rows.len() == 1
+    },
     fn(key: String) -> ! {
-    let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
-  },
+      let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
+    },
     fn(key: String, by: Int, ms: Int) -> Int! {
-    let now = time.now().unix_ms()
-    let row = db.one_with(
-      """
+      let now = time.now().unix_ms()
+      let row = db.one_with(
+        """
         insert into binx_queue_kv as kv (key, value, expires_at) values (?1, ?2, ?3)
         on conflict (key) do update set
           value = (case when kv.expires_at is not null and kv.expires_at <= ?4 then 0
@@ -1826,37 +1826,37 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
                             then excluded.expires_at else kv.expires_at end
         returning cast(value as integer) as value
         """,
-      [text_value(key), int_value(by), sq_expiry(now, ms), int_value(now)],
-    )?
-    row.int("value") ?? 0
-  },
+        [text_value(key), int_value(by), sq_expiry(now, ms), int_value(now)],
+      )?
+      row.int("value") ?? 0
+    },
     fn(key: String) -> String?! {
-    let rows = db.query_with(
-      "select value from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2)",
-      [text_value(key), int_value(time.now().unix_ms())],
-    )?
-    if rows.len() == 0 {
-      return none
-    }
-    rows[0].string("value")
-  },
+      let rows = db.query_with(
+        "select value from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2)",
+        [text_value(key), int_value(time.now().unix_ms())],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("value")
+    },
     fn(key: String, value: String, ms: Int) -> ! {
-    let now = time.now().unix_ms()
-    let _ = db.exec_with(
-      """
+      let now = time.now().unix_ms()
+      let _ = db.exec_with(
+        """
         insert into binx_queue_kv (key, value, expires_at) values (?1, ?2, ?3)
         on conflict (key) do update set value = excluded.value, items = '[]', expires_at = excluded.expires_at
         """,
-      [text_value(key), text_value(value), sq_expiry(now, ms)],
-    )?
-  },
+        [text_value(key), text_value(value), sq_expiry(now, ms)],
+      )?
+    },
     fn(key: String) -> ! {
-    let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
-  },
+      let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
+    },
     fn(key: String, value: String, ms: Int) -> Int! {
-    let now = time.now().unix_ms()
-    let row = db.one_with(
-      """
+      let now = time.now().unix_ms()
+      let row = db.one_with(
+        """
         insert into binx_queue_kv as kv (key, items, expires_at) values (?1, json_array(?2), ?3)
         on conflict (key) do update set
           items = case when kv.expires_at is not null and kv.expires_at <= ?4
@@ -1865,36 +1865,36 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
                             then excluded.expires_at else kv.expires_at end
         returning json_array_length(items) as n
         """,
-      [text_value(key), text_value(value), sq_expiry(now, ms), int_value(now)],
-    )?
-    row.int("n") ?? 0
-  },
+        [text_value(key), text_value(value), sq_expiry(now, ms), int_value(now)],
+      )?
+      row.int("n") ?? 0
+    },
     fn(key: String) -> String?! {
-    // SET sees the row as it was: the first item kept aside, then removed.
-    let rows = db.query_with(
-      """
+      // SET sees the row as it was: the first item kept aside, then removed.
+      let rows = db.query_with(
+        """
         update binx_queue_kv set shifted = json_extract(items, '$[0]'), items = json_remove(items, '$[0]')
         where key = ?1 and (expires_at is null or expires_at > ?2) and json_array_length(items) > 0
         returning shifted
         """,
-      [text_value(key), int_value(time.now().unix_ms())],
-    )?
-    if rows.len() == 0 {
-      return none
-    }
-    rows[0].string("shifted")
-  },
+        [text_value(key), int_value(time.now().unix_ms())],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("shifted")
+    },
     fn(key: String) -> List[String]! {
-    let rows = db.query_with(
-      "delete from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2) returning items",
-      [text_value(key), int_value(time.now().unix_ms())],
-    )?
-    if rows.len() == 0 {
-      return []
-    }
-    let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
-    items ?? []
-  },
+      let rows = db.query_with(
+        "delete from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2) returning items",
+        [text_value(key), int_value(time.now().unix_ms())],
+      )?
+      if rows.len() == 0 {
+        return []
+      }
+      let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
+      items ?? []
+    },
   )
 
   Store(
@@ -1903,53 +1903,53 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
     fn(name: String, n: Int) -> List[Job]! { sq_claim(db, name, n) },
     fn(j: Job, f: Finish) -> ! { sq_finish(db, j, f) },
     fn(id: Int, progress: String) -> ! {
-    let _ = db.exec_with("update binx_jobs set progress = ?2 where id = ?1", [int_value(id), text_value(progress)])?
-  },
+      let _ = db.exec_with("update binx_jobs set progress = ?2 where id = ?1", [int_value(id), text_value(progress)])?
+    },
     fn(id: Int) -> Stored?! {
-    let rows = db.query_with("select {SQ_COLUMNS} from binx_jobs where id = ?1", [int_value(id)])?
-    if rows.len() == 0 {
-      return none
-    }
-    sq_stored(rows[0])
-  },
+      let rows = db.query_with("select {SQ_COLUMNS} from binx_jobs where id = ?1", [int_value(id)])?
+      if rows.len() == 0 {
+        return none
+      }
+      sq_stored(rows[0])
+    },
     fn(state: String, name: String, n: Int) -> List[Stored]! {
-    let rows = db.query_with(
-      """
+      let rows = db.query_with(
+        """
         select {SQ_COLUMNS} from binx_jobs
         where (?1 = '' or state = ?1) and (?2 = '' or queue = ?2)
         order by id limit ?3
         """,
-      [text_value(state), text_value(name), int_value(n)],
-    )?
-    var out: List[Stored] = []
-    for r in rows {
-      out.push(sq_stored(r))
-    }
-    out
-  },
+        [text_value(state), text_value(name), int_value(n)],
+      )?
+      var out: List[Stored] = []
+      for r in rows {
+        out.push(sq_stored(r))
+      }
+      out
+    },
     fn(id: Int, what: String) -> Bool! { sq_change(db, hub, id, what) },
     fn(name: String, state: String) -> Int! {
-    db.exec(
-      """
+      db.exec(
+        """
         delete from binx_jobs
         where (?1 = '' or queue = ?1)
           and (case when ?2 = '' then state <> 'running' else state = ?2 end)
         """,
-      [name, state],
-    )
-  },
+        [name, state],
+      )
+    },
     fn() -> Map[String, Int]! {
-    let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
-    var out: Map[String, Int] = {}
-    for r in rows {
-      out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
-    }
-    out
-  },
+      let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+      var out: Map[String, Int] = {}
+      for r in rows {
+        out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+      }
+      out
+    },
     fn(grace: Int) -> Int! {
-    let now = time.now().unix_ms()
-    db.exec_with(
-      """
+      let now = time.now().unix_ms()
+      db.exec_with(
+        """
         update binx_jobs set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
           finished_at = case when attempt >= max_attempts then ?1 end,
@@ -1958,21 +1958,21 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
           last_error = 'its worker stopped while running it'
         where state = 'running' and started_at < ?1 - (timeout_ms + ?2)
         """,
-      [int_value(now), int_value(grace)],
-    )
-  },
+        [int_value(now), int_value(grace)],
+      )
+    },
     fn(ms: Int) -> Int! {
-    db.exec_with(
-      "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < ?1",
-      [int_value(time.now().unix_ms() - ms)],
-    )
-  },
+      db.exec_with(
+        "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < ?1",
+        [int_value(time.now().unix_ms() - ms)],
+      )
+    },
     fn(names: List[String]) -> Wake?! {
-    let ch: Channel[String] = channel()
-    let id = crypto.random_bytes(6).hex()
-    hub.send(Watch(id, names, ch))
-    Wake(ch, fn() { hub.send(Unwatch(id)) })
-  },
+      let ch: Channel[String] = channel()
+      let id = crypto.random_bytes(6).hex()
+      hub.send(Watch(id, names, ch))
+      Wake(ch, fn() { hub.send(Unwatch(id)) })
+    },
     c,
     fn() { hub.send(Stop) },
   )
@@ -2000,9 +2000,9 @@ private fn sq_push(db: sqlite.Conn, hub: Channel[HubAsk], jobs: List[Job]) -> Li
       returning id
       """,
       [text_value(j.queue), text_value(j.kind), text_value(j.payload), int_value(j.priority),
-      int_value(j.max_attempts), int_value(j.timeout_ms), int_value(first_run(j, now)),
-      maybe_text(j.unique_key), text_value(j.trace), text_value(options_of(j)),
-      sq_expiry(now, j.unique_for_ms), int_value(now)],
+        int_value(j.max_attempts), int_value(j.timeout_ms), int_value(first_run(j, now)),
+        maybe_text(j.unique_key), text_value(j.trace), text_value(options_of(j)),
+        sq_expiry(now, j.unique_for_ms), int_value(now)],
     )?
 
     if rows.len() == 0 {
@@ -2091,7 +2091,7 @@ private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
     where id = ?1 and state = 'running'
     """,
     [int_value(j.id), text_value(f.state), text_value(f.error), text_value(f.result),
-    text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms)],
+      text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms)],
   )?
 }
 

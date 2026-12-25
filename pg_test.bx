@@ -13,7 +13,8 @@ let URL = "postgres://jobs:jobs@127.0.0.1:55433/jobs?sslmode=disable"
 
 fn fresh(schema: String) -> postgres.Conn! {
   let admin = postgres.connect(URL)
-  admin.run("drop schema if exists {schema} cascade; create schema {schema}")
+  let name = postgres.identifier(schema)
+  admin.run("drop schema if exists {name} cascade; create schema {name}")
   admin.close()
   let db = postgres.connect("{URL}&search_path={schema}")
   queue.install(db)

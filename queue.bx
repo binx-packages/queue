@@ -3973,17 +3973,16 @@ fn dashboard(s: Store, prefix: String, allow: fn(http.Request) -> Bool) -> fn(ht
 
 private fn board(s: Store, prefix: String, r: http.Request) -> http.Response! {
   let path = if r.path.starts_with(prefix) { r.path.slice(prefix.len(), r.path.len()) } else { r.path }
-  let q = query_of(r.query)
 
   if r.method == "GET" and (path == "" or path == "/") {
-    return http.html(page(s, prefix, q["state"] ?? "dead", q["queue"] ?? "")?)
+    return http.html(page(s, prefix, r.query("state").text() ?? "dead", r.query("queue").text() ?? "")?)
   }
   if r.method == "GET" and path == "/api/counts" {
     return json_response(json.encode(counts(s)?))
   }
   if r.method == "GET" and path == "/api/jobs" {
-    let n = (q["n"] ?? "50").to_int() ?? 50
-    return json_response(json.encode(list(s, q["state"] ?? "", q["queue"] ?? "", n)?))
+    let n = r.query("n").int() ?? 50
+    return json_response(json.encode(list(s, r.query("state").text() ?? "", r.query("queue").text() ?? "", n)?))
   }
   if r.method == "POST" {
     if (r.header("x-binx-queue") ?? "") != "1" {
@@ -4018,39 +4017,6 @@ private fn board(s: Store, prefix: String, r: http.Request) -> http.Response! {
 
 private fn json_response(body: String) -> http.Response {
   http.Response(code: 200, content_type: "application/json", body: body, headers: [])
-}
-
-// "state=dead&queue=emails" as a map (values decoded).
-private fn query_of(text: String) -> Map[String, String] {
-  var out: Map[String, String] = {}
-  for pair in text.split("&") {
-    let eq = pair.find("=") ?? -1
-    if eq > 0 {
-      out[unescape(pair.slice(0, eq))] = unescape(pair.slice(eq + 1, pair.len()))
-    }
-  }
-  out
-}
-
-// A URL-encoded text: "+" and %XX.
-private fn unescape(text: String) -> String {
-  let b = text.to_bytes()
-  var out: List[Int] = []
-  var i = 0
-  while i < b.len() {
-    let c = b.byte(i)
-    if c == 43 {
-      out.push(32)
-    } else if c == 37 and i + 2 < b.len() and hex_value(b.byte(i + 1)) >= 0 and hex_value(b.byte(i + 2)) >= 0 {
-      out.push(hex_value(b.byte(i + 1)) * 16 + hex_value(b.byte(i + 2)))
-      i += 2
-    } else {
-      out.push(c)
-    }
-    i += 1
-  }
-  // Every item is a byte: from_list can't fail.
-  (Bytes.from_list(out) ?? text.to_bytes()).to_string() ?? text
 }
 
 // Text made safe inside HTML.
@@ -4170,20 +4136,6 @@ private fn sorted_texts(xs: List[String]) -> List[String] {
     out[k + 1] = x
   }
   out
-}
-
-// A hex digit's value (0-9, a-f, A-F), or -1.
-private fn hex_value(c: Int) -> Int {
-  if c >= 48 and c <= 57 {
-    return c - 48
-  }
-  if c >= 97 and c <= 102 {
-    return c - 87
-  }
-  if c >= 65 and c <= 70 {
-    return c - 55
-  }
-  -1
 }
 
 private fn hex_digit(n: Int) -> String {

@@ -2,7 +2,7 @@
   "name": "queue",
   "license": "Apache-2.0",
   "dependencies": {
-    "postgres": "github.com/binx-packages/postgres@main"
+    "postgres": "github.com/binx-packages/postgres@0.1.0"
   },
   "permissions": {
     "postgres": [

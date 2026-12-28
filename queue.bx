@@ -25,6 +25,7 @@
 */
 
 import base64
+import cron
 import crypto
 import http
 import json
@@ -3031,7 +3032,7 @@ type Event {
 
 // A job pushed by the worker on a schedule.
 type Scheduled {
-  rule: Cron
+  rule: cron.Rule
   job: Job
 }
 
@@ -3121,10 +3122,19 @@ type Worker {
   // Pushes `j` on this cron schedule ("*/5 * * * *": every 5 minutes), in
   // UTC unless `in_zone` says otherwise. Several workers can have the same
   // schedule: each time is pushed once.
-  fn every(self, cron: String, j: Job) -> Worker! {
-    let rule = parse_cron(cron)?
+  fn every(self, rule: String, j: Job) -> Worker! {
+    self.every_with(rule, j, cron.Settings())
+  }
+
+  // The same with the settings of the `cron` package: a zone for this
+  // schedule alone, and what happens on the nights the clocks change.
+  fn every_with(self, rule: String, j: Job, settings: cron.Settings) -> Worker! {
+    let read = cron.rule_with(rule, settings)?
+    if read.every_seconds() > 0 {
+      return Invalid("queue: \"{rule}\" counts from the moment each worker starts, so two workers would push twice: say when, as in \"*/5 * * * *\"")
+    }
     var w = self
-    w.schedules.push(Scheduled(rule, j))
+    w.schedules.push(Scheduled(read, j))
     w
   }
 
@@ -3820,31 +3830,46 @@ private fn tell(w: Worker, e: Event) {
 
 // ================================================================ schedules
 
-// One schedule: at each minute it matches, pushes its job once, whatever
-// the number of workers.
+// One schedule: at each of its times, pushes its job once, whatever the
+// number of workers.
 private fn schedule(w: Worker, s: Scheduled) {
-  var last = 0
+  // The minute the worker starts in still counts; what came before doesn't.
+  let start = time.now()
+  var last = time.from_unix(start.unix() - start.unix() % 60 - 1)
   while true {
-    let now = time.now()
-    last = tick(w.store, s, now, w.zone, last)
-    // Wakes just after the next minute starts.
-    time.sleep(60_000 - now.unix_ms() % 60_000 + 50)
+    let now = time.now().in_zone(w.zone)
+    last = tick(w.store, s, now, last)
+
+    // Until the next one, looking at the clock at least once a minute: it can
+    // be set, and a computer can sleep. A push that failed is tried again.
+    match s.rule.next(last.in_zone(w.zone)) {
+      some(next) -> {
+        let wait = next.unix_ms() - time.now().unix_ms()
+        time.sleep(wait <= 0 ? PUSH_AGAIN_MS : (wait < 60_000 ? wait : 60_000))
+      }
+      none -> return
+    }
   }
 }
 
-// At `now`: pushes the job if this minute matches and wasn't done yet. The
-// minute is in the job's unique key, so other workers pushing the same
-// minute add nothing (Laravel's onOneServer). Gives the minute handled.
-fn tick(s: Store, sc: Scheduled, now: time.Time, zone: time.Zone, last: Int) -> Int {
-  let minute = now.unix() / 60
-  if minute == last or not sc.rule.matches(now.in_zone(zone)) {
+// How long after a push that failed (the store is away) a schedule tries again.
+let PUSH_AGAIN_MS = 5000
+
+// Pushes the job if one of its times came after `last`, up to `now`: once,
+// also when several did (the computer slept). The time is in the job's unique
+// key, so other workers pushing the same one add nothing (Laravel's
+// onOneServer). Gives the last time done.
+fn tick(s: Store, sc: Scheduled, now: time.Time, last: time.Time) -> time.Time {
+  let due = sc.rule.previous(now.add(time.nanoseconds(1))) ?? last
+  if due.unix() <= last.unix() {
     return last
   }
-  let j = sc.job.unique_for("binx.cron:{sc.job.kind}:{sc.job.queue}:{minute}", 86_400_000)
+  let j = sc.job.unique_for("binx.cron:{sc.job.kind}:{sc.job.queue}:{due.unix()}", 86_400_000)
   push(s, j) catch e {
-    print("queue: couldn't push the scheduled `{sc.job.kind}`: {e.message}")
+    print("queue: couldn't push the scheduled `{sc.job.kind}` yet: {e.message}")
+    return last
   }
-  minute
+  due
 }
 
 // Rules for `every`, for those who don't read cron:
@@ -3890,114 +3915,6 @@ private fn clock(hh_mm: String) -> List[Int] {
     return [-1, -1]
   }
   [parts[0].to_int() ?? -1, parts[1].to_int() ?? -1]
-}
-// ================================================================ cron
-
-// A cron rule: the minutes, hours, days, months and weekdays it allows.
-type Cron {
-  minutes: List[Bool]    // 0 to 59
-  hours: List[Bool]      // 0 to 23
-  days: List[Bool]       // 1 to 31 (index 0 unused)
-  months: List[Bool]     // 1 to 12 (index 0 unused)
-  weekdays: List[Bool]   // 0 (Sunday) to 6
-  any_day: Bool          // the day field was `*`
-  any_weekday: Bool      // the weekday field was `*`
-
-  // Does this moment's minute match? As in cron, when both the day and
-  // the weekday are given, either one is enough.
-  fn matches(self, t: time.Time) -> Bool {
-    if not self.minutes[t.minute()] or not self.hours[t.hour()] or not self.months[t.month()] {
-      return false
-    }
-    let day = self.days[t.day()]
-    let weekday = self.weekdays[t.weekday() % 7]
-    if self.any_day and self.any_weekday {
-      return true
-    }
-    if self.any_day {
-      return weekday
-    }
-    if self.any_weekday {
-      return day
-    }
-    day or weekday
-  }
-}
-
-// Reads "minute hour day month weekday", each `*`, a number, a range
-// `1-5`, a step `*/15` or `1-30/2`, or a list of those `1,15,30`; or
-// one of @hourly, @daily, @weekly, @monthly, @yearly.
-fn parse_cron(text: String) -> Cron! {
-  let t = match text.trim() {
-    "@hourly" -> "0 * * * *"
-    "@daily" -> "0 0 * * *"
-    "@midnight" -> "0 0 * * *"
-    "@weekly" -> "0 0 * * 0"
-    "@monthly" -> "0 0 1 * *"
-    "@yearly" -> "0 0 1 1 *"
-    "@annually" -> "0 0 1 1 *"
-    _ -> text.trim()
-  }
-
-  var parts: List[String] = []
-  for p in t.split(" ") {
-    if p != "" {
-      parts.push(p)
-    }
-  }
-  if parts.len() != 5 {
-    return Invalid("queue: a cron rule has 5 parts (minute hour day month weekday), got \"{text}\"")
-  }
-
-  let minutes = cron_field(parts[0], 0, 59, "minute")?
-  let hours = cron_field(parts[1], 0, 23, "hour")?
-  let days = cron_field(parts[2], 1, 31, "day")?
-  let months = cron_field(parts[3], 1, 12, "month")?
-  var weekdays = cron_field(parts[4], 0, 7, "weekday")?
-  if weekdays[7] {
-    weekdays[0] = true   // 7 is Sunday too
-  }
-  Cron(minutes, hours, days, months, weekdays, parts[2] == "*", parts[4] == "*")
-}
-
-// One field: which of `low` to `high` it allows (a list indexed from 0).
-private fn cron_field(field: String, low: Int, high: Int, name: String) -> List[Bool]! {
-  var allowed = List.filled(high + 1, false)
-  for item in field.split(",") {
-    var range = item
-    var step = 1
-    let slash = item.find("/") ?? -1
-    if slash >= 0 {
-      range = item.slice(0, slash)
-      step = item.slice(slash + 1, item.len()).to_int() ?? 0
-      if step < 1 {
-        return Invalid("queue: the {name} step in \"{item}\" must be a whole number of at least 1")
-      }
-    }
-
-    var from = low
-    var to = high
-    if range != "*" {
-      let dash = range.find("-") ?? -1
-      if dash >= 0 {
-        from = range.slice(0, dash).to_int() ?? -1
-        to = range.slice(dash + 1, range.len()).to_int() ?? -1
-      } else {
-        from = range.to_int() ?? -1
-        to = if slash >= 0 { high } else { from }
-      }
-    }
-    if from < low or to > high or from > to {
-      return Invalid("queue: \"{item}\" isn't a {name} from {low} to {high}")
-    }
-
-    var v = from
-    while v <= to {
-      allowed[v] = true
-      v += step
-    }
-  }
-  allowed
 }
 
 // ================================================================ tests

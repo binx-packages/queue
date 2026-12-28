@@ -359,9 +359,18 @@ queue.worker(jobs)
   .in_zone(time.zone("America/Montreal")?)
 ```
 
-Rules have the 5 parts of cron: minute, hour, day of the month, month, day of the week (0 or 7 for Sunday), with `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/10`), and the names `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly`. As in cron, when both days are given, either one matches. Helpers write the usual ones: `queue.every_minutes(5)`, `queue.hourly_at(15)`, `queue.daily_at("03:30")`, `queue.weekdays_at("09:00")`, `queue.weekly_on(1, "08:00")`, `queue.monthly_on(1, "06:00")`.
+The rules are those of the [`cron`](https://github.com/binx-packages/cron) package: minute, hour, day of the month, month and day of the week, with lists (`1,15`), ranges (`mon-fri`), steps (`*/10`), the last day of a month (`L`), the first Monday (`mon#1`), seconds and years when there are 6 or 7 parts, and `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. As in cron, when both days are given, either one matches. Helpers write the usual ones: `queue.every_minutes(5)`, `queue.hourly_at(15)`, `queue.daily_at("03:30")`, `queue.weekdays_at("09:00")`, `queue.weekly_on(1, "08:00")`, `queue.monthly_on(1, "06:00")`. A rule that can't be read is an error when the worker is set up, not at 9:00.
 
-Each worker checks its schedules every minute, and each run is pushed as a unique job for that minute: with 1 worker or 50, the report is made once. A rule that can't be read is an error when the worker is set up, not at 9:00.
+**Each time is pushed once**, as a unique job: with 1 worker or 50, the report is made once. A worker that was busy or asleep at 9:00 pushes it when it wakes (once, also after several missed times), and a push that fails because the database is away is tried again every 5 seconds. What came before the workers started isn't made up for.
+
+**On the nights the clocks change**, a job at 02:30 runs at 03:00 when there's no 02:30, and one at 01:30 runs once when there are two. `every_with` takes the settings of `cron`, to choose otherwise, or to give one schedule a zone of its own:
+
+```binx
+import cron
+
+queue.worker(jobs)
+  .every_with("30 2 * * *", queue.job("backup", ""), cron.Settings(zone: time.zone("Europe/Paris")?, skipped: "left-out"))?
+```
 
 
 ## Encrypted payloads

@@ -2,6 +2,7 @@
   "name": "queue",
   "license": "Apache-2.0",
   "dependencies": {
+    "cron": "github.com/binx-packages/cron@0.1.0",
     "postgres": "github.com/binx-packages/postgres@0.2.0"
   },
   "permissions": {

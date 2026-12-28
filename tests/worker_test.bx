@@ -2,10 +2,12 @@
 // schedules, the dashboard. The PostgreSQL store's own tests are in
 // postgres_test.bx.
 
+import cron
 import http
 import json
 import process
 import queue
+import shared
 import time
 
 // ------------------------------------------------------------ helpers
@@ -892,97 +894,134 @@ fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int) -> time.Time {
   time.date_time(y, mo, d, h, mi, 0)
 }
 
-fn test_cron_rules() -> ! {
-  let every5 = queue.parse_cron(queue.every_minutes(5))
-  assert_eq(every5.matches(at(2027, 1, 1, 10, 15)), true)
-  assert_eq(every5.matches(at(2027, 1, 1, 10, 16)), false)
+// The rule of a schedule, as a worker reads it.
+fn read(rule: String) -> cron.Rule! {
+  queue.worker(queue.memory()).every(rule, queue.job("a", ""))?.schedules[0].rule
+}
 
+fn test_the_helpers_write_rules() -> ! {
   // 2027-01-04 is a Monday.
-  let weekdays = queue.parse_cron(queue.weekdays_at("09:00"))
-  assert_eq(weekdays.matches(at(2027, 1, 4, 9, 0)), true)
-  assert_eq(weekdays.matches(at(2027, 1, 3, 9, 0)), false)
+  assert_eq(read(queue.every_minutes(5))?.matches(at(2027, 1, 1, 10, 15)), true)
+  assert_eq(read(queue.every_minutes(5))?.matches(at(2027, 1, 1, 10, 16)), false)
+  assert_eq(read(queue.weekdays_at("09:00"))?.matches(at(2027, 1, 4, 9, 0)), true)
+  assert_eq(read(queue.weekdays_at("09:00"))?.matches(at(2027, 1, 3, 9, 0)), false)
+  assert_eq(read(queue.monthly_on(1, "00:00"))?.matches(at(2027, 3, 1, 0, 0)), true)
+  assert_eq(read(queue.monthly_on(1, "00:00"))?.matches(at(2027, 3, 2, 0, 0)), false)
+  assert_eq(read(queue.hourly_at(15))?.matches(at(2027, 1, 1, 7, 15)), true)
+  assert_eq(read(queue.daily_at("02:30"))?.matches(at(2027, 1, 1, 2, 30)), true)
+  assert_eq(read(queue.weekly_on(1, "08:00"))?.matches(at(2027, 1, 4, 8, 0)), true)
 
-  let sunday = queue.parse_cron("30 2 * * 7")
-  assert_eq(sunday.matches(at(2027, 1, 3, 2, 30)), true)
-
-  // Day and weekday both given: either one.
-  let either = queue.parse_cron("0 0 13 * 5")
-  assert_eq(either.matches(at(2027, 1, 13, 0, 0)), true)
-  assert_eq(either.matches(at(2027, 1, 8, 0, 0)), true)
-  assert_eq(either.matches(at(2027, 1, 9, 0, 0)), false)
-
-  let first = queue.parse_cron(queue.monthly_on(1, "00:00"))
-  assert_eq(first.matches(at(2027, 3, 1, 0, 0)), true)
-  assert_eq(first.matches(at(2027, 3, 2, 0, 0)), false)
-
-  let list = queue.parse_cron("0,30 8-18/2 * 1,7 *")
-  assert_eq(list.matches(at(2027, 7, 1, 10, 30)), true)
-  assert_eq(list.matches(at(2027, 7, 1, 11, 30)), false)
-  assert_eq(list.matches(at(2027, 6, 1, 10, 30)), false)
-
-  let from = queue.parse_cron("50/5 * * * *")
-  assert_eq(from.matches(at(2027, 1, 1, 0, 55)), true)
-  assert_eq(from.matches(at(2027, 1, 1, 0, 45)), false)
-
-  assert_eq(queue.parse_cron(queue.hourly_at(15)).matches(at(2027, 1, 1, 7, 15)), true)
-  assert_eq(queue.parse_cron(queue.daily_at("02:30")).matches(at(2027, 1, 1, 2, 30)), true)
-  assert_eq(queue.parse_cron(queue.weekly_on(1, "08:00")).matches(at(2027, 1, 4, 8, 0)), true)
-
-  for name in ["@hourly", "@daily", "@midnight", "@weekly", "@monthly", "@yearly", "@annually"] {
-    assert_eq(queue.parse_cron(name).matches(at(2028, 1, 2, 0, 0)), name != "@monthly" and name != "@yearly" and name != "@annually")
-  }
+  // What the `cron` package reads: names, seconds, the last day of a month.
+  assert_eq(read("0 9 * * mon-fri")?.matches(at(2027, 1, 4, 9, 0)), true)
+  assert_eq(read("0 18 L * *")?.matches(at(2027, 2, 28, 18, 0)), true)
+  assert_eq(read("30 0 9 * * *")?.matches(at(2027, 1, 4, 9, 0).add_seconds(30)), true)
 }
 
-fn cron_error(text: String) -> String {
-  match queue.parse_cron(text) {
+fn refused(rule: String) -> String {
+  match read(rule) {
     ok(_) -> "ok"
     err(e) -> e.message
   }
 }
 
-fn test_cron_mistakes() -> ! {
-  assert_eq(cron_error("* * * *"), "queue: a cron rule has 5 parts (minute hour day month weekday), got \"* * * *\"")
-  assert_eq(cron_error("60 * * * *"), "queue: \"60\" isn't a minute from 0 to 59")
-  assert_eq(cron_error("* * 0 * *"), "queue: \"0\" isn't a day from 1 to 31")
-  assert_eq(cron_error("*/0 * * * *"), "queue: the minute step in \"*/0\" must be a whole number of at least 1")
-  assert_eq(cron_error("5-2 * * * *"), "queue: \"5-2\" isn't a minute from 0 to 59")
-  assert_eq(cron_error("x * * * *"), "queue: \"x\" isn't a minute from 0 to 59")
-  assert_eq(cron_error(queue.daily_at("noon")), "queue: \"-1\" isn't a minute from 0 to 59")
-  let bad = match queue.worker(queue.memory()).every("nope", queue.job("a", "")) {
-    ok(_) -> "ok"
-    err(e) -> e.message
+fn test_a_wrong_rule_is_refused_when_the_worker_is_made() {
+  for rule in ["nope", "60 * * * *", "*/0 * * * *", queue.daily_at("noon"), queue.daily_at("9")] {
+    assert(refused(rule).starts_with("cron: "), "{rule}: {refused(rule)}")
   }
-  assert_eq(bad, "queue: a cron rule has 5 parts (minute hour day month weekday), got \"nope\"")
+
+  // It would start with each worker.
+  assert(refused("@every 5m").starts_with("queue: \"@every 5m\" counts from the moment each worker starts"), refused("@every 5m"))
 }
 
-fn test_scheduled_jobs_are_pushed_once_a_minute() -> ! {
+fn test_a_scheduled_job_is_pushed_once() -> ! {
   let s = queue.memory()
-  let w = queue.worker(s).every("*/10 * * * *", queue.job("report", "daily"))
-  let sc = w.schedules[0]
-  let zone = time.utc_zone()
-
+  let sc = queue.worker(s).every("*/10 * * * *", queue.job("report", "daily"))?.schedules[0]
+  let before = at(2027, 1, 1, 10, 19)
   let t = at(2027, 1, 1, 10, 20)
-  let last = queue.tick(s, sc, t, zone, 0)
-  assert_eq(last, t.unix() / 60)
-  // The same minute again, from this worker or another: nothing more.
-  assert_eq(queue.tick(s, sc, t, zone, last), last)
-  assert_eq(queue.tick(s, sc, t, zone, 0), last)
-  // Not a matching minute.
-  assert_eq(queue.tick(s, sc, at(2027, 1, 1, 10, 21), zone, last), last)
+
+  let last = queue.tick(s, sc, t, before)
+  assert_eq(last.unix(), t.unix())
   assert_eq(queue.size(s, "default"), 1)
 
-  // A failing push is reported, not fatal.
-  var broken = queue.memory()
+  // The same time again, from this worker or another: nothing more.
+  assert_eq(queue.tick(s, sc, t, last).unix(), t.unix())
+  assert_eq(queue.tick(s, sc, t, before).unix(), t.unix())
+  assert_eq(queue.size(s, "default"), 1)
+
+  // Not one of its times.
+  assert_eq(queue.tick(s, sc, at(2027, 1, 1, 10, 21), last).unix(), t.unix())
+  assert_eq(queue.size(s, "default"), 1)
+}
+
+// A worker that looked a minute late lost the job.
+fn test_a_late_worker_still_pushes_and_only_the_last_time() -> ! {
+  let s = queue.memory()
+  let sc = queue.worker(s).every("*/10 * * * *", queue.job("report", ""))?.schedules[0]
+  let last = queue.tick(s, sc, at(2027, 1, 1, 10, 24), at(2027, 1, 1, 10, 12))
+  assert_eq(last.unix(), at(2027, 1, 1, 10, 20).unix())
+
+  // The computer slept over 10:30, 10:40 and 10:50: one job.
+  assert_eq(queue.tick(s, sc, at(2027, 1, 1, 10, 55), last).unix(), at(2027, 1, 1, 10, 50).unix())
+  assert_eq(queue.size(s, "default"), 2)
+}
+
+// A store away for a moment lost the job of that minute.
+fn test_a_push_that_fails_is_tried_again() -> ! {
+  let s = queue.memory()
+  let sc = queue.worker(s).every("*/10 * * * *", queue.job("report", ""))?.schedules[0]
+  var broken = s
   broken.push = fn(_jobs: List[queue.Job]) -> List[Int]! { Unavailable("down") }
-  let t2 = at(2027, 1, 1, 10, 30)
-  assert_eq(queue.tick(broken, sc, t2, zone, last), t2.unix() / 60)
+
+  let before = at(2027, 1, 1, 10, 25)
+  let last = queue.tick(broken, sc, at(2027, 1, 1, 10, 30), before)
+  assert_eq(last.unix(), before.unix())
+  assert_eq(queue.tick(s, sc, at(2027, 1, 1, 10, 31), last).unix(), at(2027, 1, 1, 10, 30).unix())
+  assert_eq(queue.size(s, "default"), 1)
 }
 
 fn test_schedules_read_in_a_zone() -> ! {
-  let toronto = time.zone("America/Toronto")
-  let w = queue.worker(queue.memory()).every("0 9 * * *", queue.job("report", "")).in_zone(toronto)
-  // 14:00 UTC is 9:00 in Toronto in winter.
+  let montreal = time.zone("America/Montreal")
+  let w = queue.worker(queue.memory()).every("0 9 * * *", queue.job("report", "")).in_zone(montreal)
+
+  // 14:00 UTC is 9:00 in Montreal in winter.
   assert_eq(w.schedules[0].rule.matches(at(2027, 1, 4, 14, 0).in_zone(w.zone)), true)
+
+  // One schedule with a zone of its own.
+  let paris = cron.Settings(zone: time.zone("Europe/Paris"))
+  let own = w.every_with("0 9 * * *", queue.job("rapport", ""), paris)
+  assert_eq(own.schedules[1].rule.matches(at(2027, 1, 4, 8, 0).in_zone(w.zone)), true)
+}
+
+// How many times a rule pushes in one day, looked at every 20 seconds.
+fn pushes(rule: String, settings: cron.Settings, from: time.Time) -> List[String]! {
+  let s = queue.memory()
+  let sc = queue.worker(s).every_with(rule, queue.job("night", ""), settings)?.schedules[0]
+  var out: List[String] = []
+  var last = from
+  for i in 0..4320 {
+    let done = queue.tick(s, sc, from.add_seconds(i * 20), last)
+    if done.unix() != last.unix() {
+      out.push(done.in_zone(from.zone ?? time.utc_zone()).format("HH:mm Z"))
+      last = done
+    }
+  }
+  assert_eq(queue.size(s, "default"), out.len())
+  out
+}
+
+// The job of 02:30 was lost on the night of March without one, and the one of
+// 01:30 ran twice on the night of November with two.
+fn test_the_nights_the_clocks_change() -> ! {
+  let montreal = time.zone("America/Montreal")
+  let march = montreal.date_in(2027, 3, 14)
+  let november = montreal.date_in(2026, 11, 1)
+
+  assert_eq(pushes("30 2 * * *", cron.Settings(), march), ["03:00 -04:00"])
+  assert_eq(pushes("30 1 * * *", cron.Settings(), november), ["01:30 -04:00"])
+
+  // Or as the schedule asks.
+  assert_eq(pushes("30 2 * * *", cron.Settings(skipped: "left-out"), march), [])
+  assert_eq(pushes("30 1 * * *", cron.Settings(repeated: "twice"), november), ["01:30 -04:00", "01:30 -05:00"])
 }
 
 fn test_a_worker_pushes_its_schedule() -> ! {
@@ -993,6 +1032,28 @@ fn test_a_worker_pushes_its_schedule() -> ! {
     time.sleep(10)
   }
   assert_eq(queue.size(s, "default"), 1)
+  r.stop()
+}
+
+fn test_a_schedule_of_seconds_goes_on() -> ! {
+  let s = queue.memory()
+  var broken = s
+  let fails = shared.number(1)
+  broken.push = fn(jobs: List[queue.Job]) -> List[Int]! {
+    if fails.add(-1) >= 0 {
+      return Unavailable("down")
+    }
+    s.push(jobs)
+  }
+
+  // The first push fails, and is tried again; the rule of a year that's over
+  // ends its own.
+  let r = queue.worker(broken).every("* * * * * *", queue.job("tick", "")).every("0 0 0 1 1 * 2020", queue.job("old", "")).start()
+  let until = time.now_ms() + 20_000
+  while queue.size(s, "default") < 3 and time.now_ms() < until {
+    time.sleep(20)
+  }
+  assert(queue.size(s, "default") >= 3)
   r.stop()
 }
 

@@ -4,7 +4,7 @@
 #
 # PostgreSQL 17 by default; another version with PG_VERSION=15 ./test.sh,
 # and every supported version, one after the other, with ./test.sh --all.
-# The server listens on 127.0.0.1:55433.
+# The server listens on 127.0.0.1:25533.
 set -eu
 cd "$(dirname "$0")"
 
@@ -20,7 +20,7 @@ fi
 version=${PG_VERSION:-17}
 name=binx-queue-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" -p 127.0.0.1:55433:5432 \
+docker run -d --name "$name" -p 127.0.0.1:25533:5432 \
   -e POSTGRES_USER=jobs -e POSTGRES_PASSWORD=jobs -e POSTGRES_DB=jobs \
   "postgres:$version-alpine" >/dev/null
 trap 'docker rm -fv "$name" >/dev/null 2>&1' EXIT

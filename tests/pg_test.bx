@@ -9,7 +9,7 @@ fn test_the_postgres_store() -> ! {
   close()
 }
 
-let URL = "postgres://jobs:jobs@127.0.0.1:55433/jobs?sslmode=disable"
+let URL = "postgres://jobs:jobs@127.0.0.1:25533/jobs?sslmode=disable"
 
 fn fresh(schema: String) -> postgres.Conn! {
   let admin = postgres.connect(URL)
@@ -67,7 +67,7 @@ fn test_jobs_from_the_first_version() -> ! {
 }
 
 fn test_a_postgres_store_that_cant_connect() -> ! {
-  let r = match queue.on_postgres("postgres://jobs:wrong@127.0.0.1:55433/jobs?sslmode=disable") {
+  let r = match queue.on_postgres("postgres://jobs:wrong@127.0.0.1:25533/jobs?sslmode=disable") {
     ok(_) -> "ok"
     err(e) -> e.message
   }
@@ -170,7 +170,7 @@ fn test_a_worker_that_loses_its_table() -> ! {
   database, and run by that database's worker.
 */
 fn shard_url(n: Int) -> String {
-  "postgres://jobs:jobs@127.0.0.1:55433/jobs_shard_{n}?sslmode=disable"
+  "postgres://jobs:jobs@127.0.0.1:25533/jobs_shard_{n}?sslmode=disable"
 }
 
 fn test_jobs_on_shards() -> ! {

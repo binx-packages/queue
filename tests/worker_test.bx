@@ -813,8 +813,59 @@ fn test_a_store_that_fails() -> ! {
   var t = queue.memory()
   let id = queue.push(t, queue.job("ok", ""))
   t.finish = fn(_j: queue.Job, _f: queue.Finish) -> ! { Unavailable("the database is down") }
-  queue.worker(t).handle("ok", ok_job).drain()
+  queue.worker(t).handle("ok", ok_job).save_for(50).drain()
   assert_eq(state(t, id), "running")
+}
+
+// A store that refuses the end of a job `times` times, with this failure.
+fn refuses(s: queue.Store, times: Int, tries: Channel[Int], why: fn() -> !) -> queue.Store {
+  let real = s.finish
+  let refusals: Channel[Int] = channel()
+  for i in 0..times {
+    refusals.send(i)
+  }
+  var out = s
+  out.finish = fn(j: queue.Job, f: queue.Finish) -> ! {
+    tries.send(1)
+    match refusals.receive_within(0).value() {
+      some(_) -> why()?
+      none -> {}
+    }
+    real(j, f)
+  }
+  out
+}
+
+fn how_many(ch: Channel[Int]) -> Int {
+  var n = 0
+  ch.close()
+  for _ in ch {
+    n += 1
+  }
+  n
+}
+
+/*
+  MySQL stops one of two statements that wait for each other. When it was the
+  one that saves a job's end, the worker gave up: the job was done, stayed
+  "running", and ran a second time a minute later.
+*/
+fn test_the_end_of_a_job_is_saved_again() -> ! {
+  let s = queue.memory()
+  let id = queue.push(s, queue.job("ok", ""))
+  let tries: Channel[Int] = channel()
+  let t = refuses(s, 3, tries, fn() -> ! { Conflict("mysql: Deadlock found when trying to get lock [1213]") })
+  queue.worker(t).handle("ok", ok_job).drain()
+  assert_eq(state(s, id), "done")
+  assert_eq(how_many(tries), 4)
+
+  // A failure that trying again can't change: once.
+  let id2 = queue.push(s, queue.job("ok", ""))
+  let tries2: Channel[Int] = channel()
+  let u = refuses(s, 3, tries2, fn() -> ! { Invalid("mysql: Data too long for column 'result' [1406]") })
+  queue.worker(u).handle("ok", ok_job).drain()
+  assert_eq(state(s, id2), "running")
+  assert_eq(how_many(tries2), 1)
 }
 
 fn test_run_until_stopped() -> ! {

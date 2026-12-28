@@ -179,6 +179,7 @@ queue.worker(jobs)
 | `.serve_in_order(names, n)` | | Queues sharing `n` places, the first emptied before the next. |
 | `.poll_every(ms)` | 1000 | How often it looks for jobs anyway (delayed jobs come due without a notification). At least 10. |
 | `.keep_done(ms)` | a day | How long done and cancelled jobs are kept: their unique keys stay taken that long. |
+| `.save_for(ms)` | 30 seconds | How long it tries to save how a job ended when the database can't take it: a deadlock, a server that starts again. A job whose end can't be saved runs again later. |
 | `.in_zone(zone)` | UTC | The time zone schedules are read in. |
 
 A job whose kind no handler knows fails and is tried again later: a newer version of the worker, deployed meanwhile, may know it.

@@ -3005,6 +3005,7 @@ type Worker {
   arounds: List[Around]
   limits: List[Limit]
   listeners: List[fn(Event)]
+  save_ms: Int = 30_000
 
   // Runs `f` for jobs of this kind. A job whose kind has no handler fails,
   // and is tried again: a newer worker may know it.
@@ -3097,6 +3098,14 @@ type Worker {
   fn poll_every(self, ms: Int) -> Worker {
     var w = self
     w.poll_ms = ms
+    w
+  }
+
+  // How long to try to save how a job ended when the store can't take it (30
+  // seconds by default): one that can't be saved runs again later. 0 tries once.
+  fn save_for(self, ms: Int) -> Worker {
+    var w = self
+    w.save_ms = ms
     w
   }
 
@@ -3469,8 +3478,7 @@ private fn attempt(w: Worker, j: Job, done: Channel[Int]) {
   }
 
   let f = finish_of(w, job, outcome)
-  let finish = w.store.finish
-  match finish(job, f) {
+  match save(w, job, f) {
     ok -> after_finish(w, job, f, outcome)
     // The store is gone: the job stays running, and is rescued later.
     err(e) -> print("queue: couldn't record job {job.id}: {e.message}")
@@ -3479,6 +3487,36 @@ private fn attempt(w: Worker, j: Job, done: Channel[Int]) {
   let ms = time.now_ms() - started
   tell(w, Event(event_of(outcome, f), job, f.error, ms))
   done.send(1)
+}
+
+/*
+  Saves how a job ended. A job whose end isn't saved runs again later, so when
+  the store can't take it now (a deadlock, a database that starts again), it's
+  tried again for `save_ms`. That's safe: a store changes a job only while it's
+  running.
+*/
+private fn save(w: Worker, job: Job, f: Finish) -> ! {
+  let finish = w.store.finish
+  let until = time.now_ms() + w.save_ms
+  var pause = 10
+
+  while true {
+    match finish(job, f) {
+      ok -> return
+      err(e) -> {
+        let may_do_later = match e.kind {
+          Conflict -> true
+          Unavailable -> true
+          _ -> false
+        }
+        if not may_do_later or time.now_ms() + pause > until {
+          return e
+        }
+      }
+    }
+    time.sleep(pause)
+    pause = pause < 1_000 ? pause * 2 : pause
+  }
 }
 
 type Before {

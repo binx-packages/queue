@@ -1,0 +1,466 @@
+/*
+  The PostgreSQL store: its tables, and its statements.
+*/
+
+import json
+import postgres
+import jobs.jobs.{Job, listed}
+import stores.options.{options_of, with_options}
+import stores.stores.{Change, Coord, Finish, State, Store, Stored, Wake, state_from, state_text}
+
+/*
+  Jobs in a PostgreSQL table: the default store. A job pushed inside a
+  transaction exists only if the transaction commits, so the order and its
+  receipt are saved together or not at all. Workers take jobs with
+  `FOR UPDATE SKIP LOCKED` (two never take the same one) and wake on
+  `LISTEN/NOTIFY` the moment one is pushed.
+
+    let store = queue.on_postgres(url)?          // a pool, the tables, and notifications
+    let in_tx = queue.postgres(tx)               // any connection: a transaction's too
+*/
+fn on_postgres(url: String) -> Store! {
+  let db = postgres.pool(url, 8)?
+  install(db)?
+  var s = postgres_store(db, url)
+  let close = s.close
+  s.close = fn() {
+    close()
+    db.close()
+  }
+  s
+}
+
+// The store on a connection you hold (a pool, or a transaction to push in).
+// Its workers look for jobs on a timer: use `on_postgres` for a worker.
+fn postgres(db: postgres.Conn) -> Store {
+  postgres_store(db, "")
+}
+
+// ================================================================ the tables
+
+/*
+  The tables' version, written on binx_jobs as its comment. Change it
+  whenever schema() changes, so programs already installed run it again.
+*/
+let SCHEMA_VERSION = "binx-queue schema 2"
+
+/*
+  The tables and their indexes: `on_postgres` makes them, or run this in a
+  migration (`queue.schema()` gives the SQL). Safe to run again, and cheap:
+  when the tables are already this version, nothing runs (no ALTER, so no
+  lock on the table, however many programs start).
+*/
+fn install(db: postgres.Conn) -> ! {
+  let rows = db.query("select coalesce(obj_description(to_regclass('binx_jobs'), 'pg_class'), '') as version", [])?
+  if rows.len() > 0 and (rows[0].string("version") ?? "") == SCHEMA_VERSION {
+    return
+  }
+  let _ = db.run(schema())?
+}
+
+// The SQL that makes the tables, for a migration tool.
+fn schema() -> String {
+  /*
+    The lock first: two programs installing at the same moment would
+    otherwise both create the table, and one fails in PostgreSQL's own
+    catalog ("if not exists" doesn't cover that race). One lock per
+    schema, so installs elsewhere don't wait; it lasts until the end of
+    the transaction these statements run in.
+  */
+  """
+  select pg_advisory_xact_lock(hashtext('binx_queue.install:' || current_schema()));
+
+  create table if not exists binx_jobs (
+    id            bigserial primary key,
+    queue         text not null default 'default',
+    kind          text not null,
+    payload       text not null default '',
+    state         text not null default 'ready'
+                  check (state in ('ready', 'running', 'done', 'dead', 'cancelled')),
+    priority      integer not null default 0,
+    attempt       integer not null default 0,
+    max_attempts  integer not null default 20,
+    timeout_ms    bigint not null default 900000,
+    run_at        timestamptz not null default now(),
+    unique_key    text,
+    last_error    text,
+    trace         text not null default '',
+    inserted_at   timestamptz not null default now(),
+    started_at    timestamptz,
+    finished_at   timestamptz
+  );
+
+  alter table binx_jobs add column if not exists options text not null default '';
+  alter table binx_jobs add column if not exists result text not null default '';
+  alter table binx_jobs add column if not exists progress text not null default '';
+  alter table binx_jobs add column if not exists unique_hold text;
+  alter table binx_jobs add column if not exists hold_until timestamptz;
+
+  drop index if exists binx_jobs_unique;
+
+  create index if not exists binx_jobs_ready
+    on binx_jobs (queue, priority, run_at, id) where state = 'ready';
+
+  create unique index if not exists binx_jobs_held
+    on binx_jobs (unique_hold) where unique_hold is not null;
+
+  create index if not exists binx_jobs_running
+    on binx_jobs (started_at) where state = 'running';
+
+  create table if not exists binx_queue_kv (
+    key         text primary key,
+    value       text not null default '',
+    items       jsonb not null default '[]',
+    expires_at  timestamptz
+  );
+
+  comment on table binx_jobs is '{SCHEMA_VERSION}';
+  """
+}
+
+// ================================================================ rows as jobs
+
+let COLUMNS = "id, queue, kind, payload, state, priority, attempt, max_attempts, timeout_ms, unique_key, trace, options, coalesce(last_error, '') as last_error, result, progress, (extract(epoch from run_at) * 1000)::bigint as run_at_ms"
+
+private fn pg_job(r: postgres.Row) -> Job {
+  let j = Job(r.int("id") ?? 0, r.string("kind") ?? "", r.string("payload") ?? "",
+    r.string("queue") ?? "", r.int("priority") ?? 0, r.int("attempt") ?? 0,
+    r.int("max_attempts") ?? 1, r.int("timeout_ms") ?? 900_000, 0, 0,
+    r.string("unique_key"), r.string("trace") ?? "", 0, false, [], 0, 0, 0, false, {})
+  with_options(j, r.string("options") ?? "")
+}
+
+private fn pg_stored(r: postgres.Row) -> Stored! {
+  let j = pg_job(r)
+  Stored(j.id, j.queue, j.kind, j.payload, state_from(r.string("state") ?? "")?, j.attempt, j.max_attempts,
+    r.string("last_error") ?? "", r.string("result") ?? "", r.string("progress") ?? "",
+    r.int("run_at_ms") ?? 0, j.meta)
+}
+
+// ================================================================ the store
+
+private fn postgres_store(db: postgres.Conn, url: String) -> Store {
+  let c = Coord(
+    fn(key: String, ms: Int) -> Bool! {
+      let rows = db.query(
+        """
+        insert into binx_queue_kv (key, value, expires_at)
+        values ($1, 'locked', case when $2::bigint > 0 then now() + $2::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set value = 'locked', items = '[]', expires_at = excluded.expires_at
+          where binx_queue_kv.expires_at is not null and binx_queue_kv.expires_at <= now()
+        returning key
+        """,
+        [key, "{ms}"],
+      )?
+      rows.len() == 1
+    },
+    fn(key: String) -> ! {
+      let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
+    },
+    fn(key: String, by: Int, ms: Int) -> Int! {
+      let row = db.one(
+        """
+        insert into binx_queue_kv as kv (key, value, expires_at)
+        values ($1, $2, case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set
+          value = (case when kv.expires_at is not null and kv.expires_at <= now() then 0
+                        else coalesce(nullif(kv.value, '')::bigint, 0) end + $2::bigint)::text,
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= now()
+                            then excluded.expires_at else kv.expires_at end
+        returning value
+        """,
+        [key, "{by}", "{ms}"],
+      )?
+      (row.string("value") ?? "0").to_int() ?? 0
+    },
+    fn(key: String) -> String?! {
+      let rows = db.query(
+        "select value from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now())",
+        [key],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("value")
+    },
+    fn(key: String, value: String, ms: Int) -> ! {
+      let _ = db.exec(
+        """
+        insert into binx_queue_kv (key, value, expires_at)
+        values ($1, $2, case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set value = excluded.value, items = '[]', expires_at = excluded.expires_at
+        """,
+        [key, value, "{ms}"],
+      )?
+    },
+    fn(key: String) -> ! {
+      let _ = db.exec("delete from binx_queue_kv where key = $1", [key])?
+    },
+    fn(key: String, value: String, ms: Int) -> Int! {
+      let row = db.one(
+        """
+        insert into binx_queue_kv as kv (key, items, expires_at)
+        values ($1, jsonb_build_array($2::text),
+                case when $3::bigint > 0 then now() + $3::bigint * interval '1 millisecond' end)
+        on conflict (key) do update set
+          items = case when kv.expires_at is not null and kv.expires_at <= now()
+                       then jsonb_build_array($2::text) else kv.items || jsonb_build_array($2::text) end,
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= now()
+                            then excluded.expires_at else kv.expires_at end
+        returning jsonb_array_length(items) as n
+        """,
+        [key, value, "{ms}"],
+      )?
+      row.int("n") ?? 0
+    },
+    fn(key: String) -> String?! {
+      let rows = db.query(
+        """
+        with old as (
+          select items->>0 as first from binx_queue_kv
+          where key = $1 and (expires_at is null or expires_at > now()) and jsonb_array_length(items) > 0
+          for update
+        )
+        update binx_queue_kv set items = items - 0 from old where key = $1
+        returning old.first
+        """,
+        [key],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("first")
+    },
+    fn(key: String) -> List[String]! {
+      let rows = db.query(
+        "delete from binx_queue_kv where key = $1 and (expires_at is null or expires_at > now()) returning items::text as items",
+        [key],
+      )?
+      if rows.len() == 0 {
+        return []
+      }
+      let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
+      items ?? []
+    },
+  )
+
+  Store(
+    "postgres",
+    fn(jobs: List[Job]) -> List[Int]! { pg_push(db, jobs) },
+    fn(name: String, n: Int) -> List[Job]! { pg_claim(db, name, n) },
+    fn(j: Job, f: Finish) -> ! { pg_finish(db, j, f) },
+    fn(id: Int, progress: String) -> ! {
+      let _ = db.exec("update binx_jobs set progress = $2 where id = $1::bigint", ["{id}", progress])?
+    },
+    fn(id: Int) -> Stored?! {
+      let rows = db.query("select {COLUMNS} from binx_jobs where id = $1::bigint", ["{id}"])?
+      if rows.len() == 0 {
+        return none
+      }
+      pg_stored(rows[0])?
+    },
+    fn(state: State?, name: String, n: Int) -> List[Stored]! {
+      let rows = db.query(
+        """
+        select {COLUMNS} from binx_jobs
+        where ($1 = '' or state = $1) and ($2 = '' or queue = $2)
+        order by id limit $3::int
+        """,
+        [state_text(state), name, "{n}"],
+      )?
+      var out: List[Stored] = []
+      for r in rows {
+        out.push(pg_stored(r)?)
+      }
+      out
+    },
+    fn(id: Int, what: Change) -> Bool! { pg_change(db, id, what) },
+    fn(name: String, state: State?) -> Int! {
+      db.exec(
+        """
+        delete from binx_jobs
+        where ($1 = '' or queue = $1)
+          and (case when $2 = '' then state <> 'running' else state = $2 end)
+        """,
+        [name, state_text(state)],
+      )
+    },
+    fn() -> Map[String, Int]! {
+      let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+      var out: Map[String, Int] = {}
+      for r in rows {
+        out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+      }
+      out
+    },
+    fn(grace: Int) -> Int! {
+      db.exec(
+        """
+        update binx_jobs set
+          state = case when attempt >= max_attempts then 'dead' else 'ready' end,
+          finished_at = case when attempt >= max_attempts then now() end,
+          unique_hold = case when attempt >= max_attempts then null else unique_hold end,
+          run_at = now(),
+          last_error = 'its worker stopped while running it'
+        where state = 'running'
+          and started_at < now() - (timeout_ms + $1::bigint) * interval '1 millisecond'
+        """,
+        ["{grace}"],
+      )
+    },
+    fn(ms: Int) -> Int! {
+      db.exec(
+        """
+        delete from binx_jobs
+        where state in ('done', 'cancelled')
+          and finished_at < now() - $1::bigint * interval '1 millisecond'
+        """,
+        ["{ms}"],
+      )
+    },
+    fn(names: List[String]) -> Wake?! {
+      if url == "" {
+        return none
+      }
+      let l = postgres.listen(url, ["binx_jobs"])?
+      let out: Channel[String] = channel()
+      spawn pg_forward(l, names, out)
+      // Stopping the listener closes its notes, which ends pg_forward.
+      Wake(out, fn() { l.stop() })
+    },
+    c,
+    fn() {},
+  )
+}
+
+// ================================================================ its statements
+
+// Notifications about `names` to the worker; ends when it closes `out`.
+private fn pg_forward(l: postgres.Listener, names: List[String], out: Channel[String]) {
+  for n in l.notes {
+    if listed(names, n.payload) {
+      out.send(n.payload)
+    }
+  }
+}
+
+private fn pg_push(db: postgres.Conn, jobs: List[Job]) -> List[Int]! {
+  var ids: List[Int] = []
+  for j in jobs {
+    let key = j.unique_key ?? ""
+    if key != "" {
+      // A hold for a time that's over lets the key go.
+      let _ = db.exec(
+        "update binx_jobs set unique_hold = null where unique_hold = $1 and hold_until is not null and hold_until <= now()",
+        [key],
+      )?
+    }
+    let rows = db.query(
+      """
+      insert into binx_jobs
+        (queue, kind, payload, priority, max_attempts, timeout_ms, run_at, unique_key, trace,
+         options, unique_hold, hold_until)
+      values
+        ($1, $2, $3, $4::int, $5::int, $6::bigint,
+         case when $7::bigint > 0 then to_timestamp($7::bigint / 1000.0)
+              else now() + $8::bigint * interval '1 millisecond' end,
+         $9, $10, $11, $9,
+         case when $12::bigint > 0 then now() + $12::bigint * interval '1 millisecond' end)
+      on conflict (unique_hold) where unique_hold is not null do nothing
+      returning id
+      """,
+      [j.queue, j.kind, j.payload, "{j.priority}", "{j.max_attempts}", "{j.timeout_ms}",
+        "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace, options_of(j), "{j.unique_for_ms}"],
+    )?
+
+    if rows.len() == 0 {
+      // The key is held: the job that holds it.
+      let same = db.query("select id from binx_jobs where unique_hold = $1", [key])?
+      ids.push(if same.len() > 0 { same[0].int("id") ?? 0 } else { 0 })
+      continue
+    }
+
+    // Wakes the workers of that queue (at commit, inside a transaction).
+    let _ = db.exec("select pg_notify('binx_jobs', $1)", [j.queue])?
+    ids.push(rows[0].int("id") ?? 0)
+  }
+  ids
+}
+
+private fn pg_claim(db: postgres.Conn, name: String, n: Int) -> List[Job]! {
+  // The update gives its rows in no order: sorted again after.
+  let rows = db.query(
+    """
+    with taken as (
+      update binx_jobs
+      set state = 'running', attempt = attempt + 1, started_at = now(),
+        unique_hold = case when options like '%"unique_until_start":true%' then null else unique_hold end
+      where id in (
+        select id from binx_jobs
+        where queue = $1 and state = 'ready' and run_at <= now()
+        order by priority, run_at, id
+        limit $2::int
+        for update skip locked
+      )
+      returning *
+    )
+    select {COLUMNS} from taken order by priority, run_at, id
+    """,
+    [name, "{n}"],
+  )?
+  var jobs: List[Job] = []
+  for r in rows {
+    jobs.push(pg_job(r))
+  }
+  jobs
+}
+
+private fn pg_finish(db: postgres.Conn, j: Job, f: Finish) -> ! {
+  let back = if f.counted { 0 } else { 1 }
+  var done = j
+  done.exceptions = f.errors
+  let _ = db.exec(
+    """
+    update binx_jobs set
+      state = $2,
+      last_error = nullif($3, ''),
+      result = $4,
+      options = $5,
+      attempt = attempt - $6::int,
+      run_at = case when $2 = 'ready' then now() + $7::bigint * interval '1 millisecond' else run_at end,
+      finished_at = case when $2 = 'ready' then null else now() end,
+      unique_hold = case when $2 in ('dead', 'cancelled') then null else unique_hold end
+    where id = $1::bigint and state = 'running'
+    """,
+    ["{j.id}", f.state.text(), f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}"],
+  )?
+}
+
+private fn pg_change(db: postgres.Conn, id: Int, what: Change) -> Bool! {
+  if what == stores.Retry {
+    let rows = db.query(
+      """
+      update binx_jobs set state = 'ready', attempt = 0, run_at = now(), finished_at = null,
+        unique_hold = case when unique_key is not null and not exists (
+          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key
+        ) then unique_key end
+      where id = $1::bigint and state in ('dead', 'cancelled')
+      returning queue
+      """,
+      ["{id}"],
+    )?
+    if rows.len() == 0 {
+      return false
+    }
+    let _ = db.exec("select pg_notify('binx_jobs', $1)", [rows[0].string("queue") ?? "default"])?
+    return true
+  }
+  if what == stores.Cancel {
+    let n = db.exec(
+      "update binx_jobs set state = 'cancelled', finished_at = now(), unique_hold = null where id = $1::bigint and state = 'ready'",
+      ["{id}"],
+    )?
+    return n > 0
+  }
+  db.exec("delete from binx_jobs where id = $1::bigint and state <> 'running'", ["{id}"])? > 0
+}

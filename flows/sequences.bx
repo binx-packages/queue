@@ -1,0 +1,36 @@
+/*
+  Sequences: jobs of one key, one at a time, in the order they were pushed.
+*/
+
+import flows.batches.{number_of}
+import jobs.jobs.{Job}
+import stores.stores.{Store, need_coord}
+
+// Whether a job in sequence may run now: every job of its key pushed
+// before it has ended.
+fn sequence_turn(s: Store, j: Job) -> Bool! {
+  let key = j.meta["sequence"] ?? ""
+  if key == "" {
+    return true
+  }
+  let n = (j.meta["sequence_n"] ?? "0").to_int() ?? 0
+  let c = need_coord(s, "a job in sequence")?
+  let get = c.get
+  let done = number_of(get("binx.seq:{key}:done")?)
+  n <= done + 1
+}
+
+// A job of a sequence ended for good: the next may go. Once per job.
+fn sequence_moves_on(s: Store, meta: Map[String, String]) {
+  let key = meta["sequence"] ?? ""
+  if key == "" {
+    return
+  }
+  match s.coord {
+    none -> {}
+    some(c) -> {
+      let add = c.add
+      add("binx.seq:{key}:done", 1, 0) catch _ {}
+    }
+  }
+}

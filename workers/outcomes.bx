@@ -1,0 +1,145 @@
+/*
+  How an attempt ended: what the store records, how long until the next
+  try, and what follows (a chain's next job, a batch's counts).
+*/
+
+import crypto
+import time
+import flows.batches.{batch_step}
+import flows.chains.{next_in_chain}
+import flows.sequences.{sequence_moves_on}
+import flows.workflows.{workflow_step_done}
+import jobs.jobs.{Job, decode}
+import jobs.managing.{push}
+import stores.stores.{Finish, Store}
+import workers.workers.{Worker}
+
+// How a handler ended.
+type Outcome {
+  how: String        // ok, failed, release, snooze, dead, cancel
+  message: String
+  ms: Int
+  result: String
+}
+
+fn outcome_of(e: Error) -> Outcome {
+  let control = e.fields["binx.queue"] ?? ""
+  let ms = (e.fields["ms"] ?? "0").to_int() ?? 0
+  if control == "release" {
+    return Outcome("release", e.message, ms, "")
+  }
+  if control == "snooze" {
+    return Outcome("snooze", e.message, ms, "")
+  }
+  if control == "dead" {
+    return Outcome("dead", e.message, 0, "")
+  }
+  if control == "cancel" {
+    return Outcome("cancel", e.message, 0, "")
+  }
+  match e.kind {
+    // The input itself is wrong: no later try can fix it.
+    Invalid -> Outcome("cancel", e.message, 0, "")
+    _ -> Outcome("failed", e.message, 0, "")
+  }
+}
+
+// What the store records for this outcome.
+fn finish_of(w: Worker, j: Job, o: Outcome) -> Finish {
+  let errors = j.exceptions
+  if o.how == "ok" or o.how == "skip" {
+    return Finish(stores.Done, "", 0, true, errors, o.result)
+  }
+  if o.how == "cancel" {
+    return Finish(stores.Cancelled, o.message, 0, true, errors, "")
+  }
+  if o.how == "dead" {
+    return Finish(stores.Dead, o.message, 0, true, errors + 1, "")
+  }
+  if o.how == "snooze" {
+    return Finish(stores.Ready, o.message, o.ms, false, errors, "")
+  }
+  if o.how == "release" {
+    if j.attempt >= j.max_attempts {
+      return Finish(stores.Dead, "released after its last try", 0, true, errors, "")
+    }
+    return Finish(stores.Ready, o.message, o.ms, true, errors, "")
+  }
+
+  // A real failure.
+  let now = time.now().unix_ms()
+  let more = errors + 1
+  let out_of_tries = j.attempt >= j.max_attempts
+  let too_many_errors = j.max_exceptions > 0 and more >= j.max_exceptions
+  let too_late = j.retry_until_ms > 0 and now >= j.retry_until_ms
+  if out_of_tries or too_many_errors or too_late {
+    return Finish(stores.Dead, o.message, 0, true, more, "")
+  }
+  Finish(stores.Ready, o.message, wait_before(j), true, more, "")
+}
+
+// How long to wait before the next try: the job's own backoff, or 15 s
+// plus attempt⁴ s (as Oban and Sidekiq do), plus up to a tenth more at
+// random so jobs that failed together don't all come back together.
+fn wait_before(j: Job) -> Int {
+  if j.backoff_ms.len() > 0 {
+    let i = if j.attempt - 1 < j.backoff_ms.len() { j.attempt - 1 } else { j.backoff_ms.len() - 1 }
+    return j.backoff_ms[if i < 0 { 0 } else { i }]
+  }
+  let a = if j.attempt > 20 { 20 } else { j.attempt }
+  let ms = (15 + a * a * a * a) * 1000
+  let r = crypto.random_bytes(2)
+  let spread = r.byte(0) * 256 + r.byte(1)
+  ms + ms / 10 * spread / 65535
+}
+
+// What follows an attempt: failures counted for `throttle_errors`, and
+// for a job that ended for good, its chain, batch, workflow and sequence.
+fn after_finish(w: Worker, j: Job, f: Finish, o: Outcome) {
+  if o.how == "failed" or o.how == "dead" {
+    for l in w.limits {
+      if l.kind == j.kind and l.how == "errors" {
+        match w.store.coord {
+          some(c) -> {
+            let add = c.add
+            add("binx.errors:{l.kind}", 1, l.per_ms) catch _ {}
+          }
+          none -> {}
+        }
+      }
+    }
+  }
+  if f.state == stores.Ready {
+    return
+  }
+
+  follow_up(w.store, j, f.state == stores.Done) catch e {
+    print("queue: job {j.id} ended, but what follows it couldn't be pushed: {e.message}")
+  }
+}
+
+private fn follow_up(s: Store, j: Job, worked: Bool) -> ! {
+  if j.meta.has("sequence") {
+    sequence_moves_on(s, j.meta)
+  }
+  if worked {
+    match next_in_chain(j) {
+      some(next) -> {
+        push(s, next)?
+        // The batch or workflow waits for the end of the chain.
+        return
+      }
+      none -> {}
+    }
+    workflow_step_done(s, j)?
+  } else {
+    let failure = j.meta["chain_failure"] ?? ""
+    if failure != "" {
+      push(s, decode(failure)?)?
+    }
+  }
+  let batch = j.meta["batch"] ?? ""
+  if batch != "" {
+    batch_step(s, batch, j.id, worked)?
+  }
+}

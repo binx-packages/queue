@@ -1,0 +1,141 @@
+/*
+  Workflows: jobs that wait for the ones they depend on.
+*/
+
+import crypto
+import json
+import flows.batches.{BATCH_KEPT}
+import jobs.jobs.{Job, decode, encode, listed}
+import jobs.managing.{push, push_all}
+import stores.stores.{Store, need_coord}
+
+/*
+  Jobs with dependencies: each runs once all the ones it waits for are
+  done. Steps that don't wait for each other run at the same time.
+
+    queue.workflow()
+      .step("fetch", queue.job("fetch_orders", day), [])
+      .step("totals", queue.job("totals", day), ["fetch"])
+      .step("stock", queue.job("stock", day), ["fetch"])
+      .step("report", queue.job("send_report", day), ["totals", "stock"])
+      .dispatch(store)?
+
+  A step that fails for good stops the steps that wait for it (they're
+  never pushed); the others go on.
+*/
+type Workflow {
+  steps: List[Step]
+
+  fn step(self, name: String, j: Job, after: List[String]) -> Workflow {
+    var w = self
+    w.steps.push(Step(name, j, after))
+    w
+  }
+
+  // Pushes the steps that wait for nothing: the workflow's id.
+  fn dispatch(self, s: Store) -> String! {
+    let c = need_coord(s, "a workflow")?
+    var names: List[String] = []
+    for st in self.steps {
+      if listed(names, st.name) {
+        return Invalid("queue: two workflow steps are named `{st.name}`")
+      }
+      names.push(st.name)
+    }
+    for st in self.steps {
+      for a in st.after {
+        if not listed(names, a) {
+          return Invalid("queue: step `{st.name}` waits for `{a}`, which isn't a step")
+        }
+      }
+    }
+    if has_cycle(self.steps) {
+      return Invalid("queue: the workflow's steps wait for each other in a circle")
+    }
+
+    let id = crypto.random_bytes(8).hex()
+    let set = c.set
+    let add = c.add
+    var first: List[Job] = []
+    for st in self.steps {
+      var x = st.job
+      x.meta["workflow"] = id
+      x.meta["workflow_step"] = st.name
+      // Who waits for this step.
+      var waiting: List[String] = []
+      for other in self.steps {
+        if listed(other.after, st.name) {
+          waiting.push(other.name)
+        }
+      }
+      set("binx.wf:{id}:next:{st.name}", json.encode(waiting), BATCH_KEPT)?
+      if st.after.len() == 0 {
+        first.push(x)
+      } else {
+        add("binx.wf:{id}:wait:{st.name}", st.after.len(), BATCH_KEPT)?
+        set("binx.wf:{id}:job:{st.name}", encode(x), BATCH_KEPT)?
+      }
+    }
+    push_all(s, first)?
+    id
+  }
+}
+
+type Step {
+  name: String
+  job: Job
+  after: List[String]
+}
+
+fn workflow() -> Workflow {
+  Workflow([])
+}
+
+private fn has_cycle(steps: List[Step]) -> Bool {
+  // Removes steps whose dependencies are all removed; a circle is left over.
+  var left = steps
+  var gone: List[String] = []
+  var moved = true
+  while moved {
+    moved = false
+    var keep: List[Step] = []
+    for st in left {
+      var ready = true
+      for a in st.after {
+        if not listed(gone, a) {
+          ready = false
+        }
+      }
+      if ready {
+        gone.push(st.name)
+        moved = true
+      } else {
+        keep.push(st)
+      }
+    }
+    left = keep
+  }
+  left.len() > 0
+}
+
+// A step is done: the steps waiting only for it now are pushed.
+fn workflow_step_done(s: Store, j: Job) -> ! {
+  let id = j.meta["workflow"] ?? ""
+  let name = j.meta["workflow_step"] ?? ""
+  if id == "" or name == "" {
+    return
+  }
+  let c = need_coord(s, "a workflow")?
+  let get = c.get
+  let add = c.add
+  let next_read: List[String]? = json.decode(get("binx.wf:{id}:next:{name}")? ?? "[]")
+  let next = next_read ?? []
+  for n in next {
+    if add("binx.wf:{id}:wait:{n}", -1, BATCH_KEPT)? == 0 {
+      let text = get("binx.wf:{id}:job:{n}")? ?? ""
+      if text != "" {
+        push(s, decode(text)?)?
+      }
+    }
+  }
+}

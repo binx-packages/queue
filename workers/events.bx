@@ -1,0 +1,60 @@
+/*
+  What happened to a job, told to those who listen (`on_event`).
+*/
+
+import jobs.jobs.{Job}
+import stores.stores.{Finish}
+import workers.outcomes.{Outcome}
+import workers.workers.{Worker}
+
+// What happened to a job.
+enum EventKind {
+  JobDone = "done"
+  // It will be tried again later.
+  JobFailed = "failed"
+  // It failed its last try.
+  JobDead = "dead"
+  JobCancelled = "cancelled"
+  // Its handler gave it back, to run again later.
+  JobReleased = "released"
+  // It waits, and the attempt doesn't count.
+  JobSnoozed = "snoozed"
+  // It didn't run: its batch was cancelled, or its group was taken by
+  // another job.
+  JobSkipped = "skipped"
+}
+
+/*
+  Something that happened to a job, for `on_event`: metrics, logs, alerts.
+  `ms` is how long the attempt ran.
+*/
+type Event {
+  what: EventKind
+  job: Job
+  error: String
+  ms: Int
+}
+
+fn event_of(o: Outcome, f: Finish) -> EventKind {
+  if o.how == "skip" {
+    return JobSkipped
+  }
+  if o.how == "snooze" {
+    return JobSnoozed
+  }
+  if o.how == "release" and f.state == stores.Ready {
+    return JobReleased
+  }
+  match f.state {
+    Ready -> JobFailed
+    Done -> JobDone
+    Dead -> JobDead
+    _ -> JobCancelled
+  }
+}
+
+fn tell(w: Worker, e: Event) {
+  for f in w.listeners {
+    f(e)
+  }
+}

@@ -1,0 +1,212 @@
+/*
+  One attempt at a job: whether it may run now, running it within its
+  time, and saving how it went.
+*/
+
+import process
+import time
+import flows.batches.{batch_cancelled, number_of}
+import flows.groups.{group_payload}
+import flows.sequences.{sequence_turn}
+import jobs.jobs.{Job}
+import stores.stores.{Finish, need_coord}
+import workers.events.{Event, event_of, tell}
+import workers.outcomes.{Outcome, after_finish, finish_of, outcome_of}
+import workers.workers.{Worker}
+
+// Runs one job, in its own process with its time limit, and records how it
+// went; then what follows (a chain's next job, a batch's counts...).
+fn attempt(w: Worker, j: Job, done: Channel[Int]) {
+  let started = time.now_ms()
+  var job = j
+  var held: List[String] = []
+
+  // Before it runs: may it?
+  let skip = before_run(w, job, held) catch e { Before(Outcome("snooze", e.message, 1000, ""), held, job) }
+  var outcome = skip.outcome
+  held = skip.held
+  job = skip.job
+
+  if outcome.how == "" {
+    let result: Channel[Outcome] = channel(1)
+    let p = spawn run_handler(w, job, result)
+    outcome = match p.wait_within(job.timeout_ms) {
+      none -> {
+        p.stop_with("timed out")
+        if job.fail_on_timeout {
+          Outcome("dead", "timed out after {job.timeout_ms} ms", 0, "")
+        } else {
+          Outcome("failed", "timed out after {job.timeout_ms} ms", 0, "")
+        }
+      }
+      some(exit) -> match exit {
+        Finished -> result.receive_within(0).value() ?? Outcome("failed", "the handler ended without an answer", 0, "")
+        Crashed(message) -> Outcome("failed", "crashed: {message}", 0, "")
+        Stopped(reason) -> Outcome("failed", "stopped: {reason}", 0, "")
+      }
+    }
+  }
+
+  // Locks it held (at_most places, without_overlapping) go back.
+  match w.store.coord {
+    some(c) -> {
+      let unlock = c.unlock
+      for key in held {
+        unlock(key) catch _ {}
+      }
+    }
+    none -> {}
+  }
+
+  let f = finish_of(w, job, outcome)
+  match save(w, job, f) {
+    ok -> after_finish(w, job, f, outcome)
+    // The store is gone: the job stays running, and is rescued later.
+    err(e) -> print("queue: couldn't record job {job.id}: {e.message}")
+  }
+
+  let ms = time.now_ms() - started
+  tell(w, Event(event_of(outcome, f), job, f.error, ms))
+  done.send(1)
+}
+
+/*
+  Saves how a job ended. A job whose end isn't saved runs again later, so when
+  the store can't take it now (a deadlock, a database that starts again), it's
+  tried again for `save_ms`. That's safe: a store changes a job only while it's
+  running.
+*/
+private fn save(w: Worker, job: Job, f: Finish) -> ! {
+  let finish = w.store.finish
+  let until = time.now_ms() + w.save_ms
+  var pause = 10
+
+  while true {
+    match finish(job, f) {
+      ok -> return
+      err(e) -> {
+        let may_do_later = match e.kind {
+          Conflict -> true
+          Unavailable -> true
+          _ -> false
+        }
+        if not may_do_later or time.now_ms() + pause > until {
+          return e
+        }
+      }
+    }
+    time.sleep(pause)
+    pause = pause < 1_000 ? pause * 2 : pause
+  }
+}
+
+type Before {
+  outcome: Outcome
+  held: List[String]
+  job: Job
+}
+
+// Checks done before a job runs: its batch cancelled, its turn in a
+// sequence, its group, the limits. An outcome when it shouldn't run now.
+private fn before_run(w: Worker, j: Job, held: List[String]) -> Before! {
+  var job = j
+  var locks = held
+  let none_yet = Outcome("", "", 0, "")
+
+  let batch = j.meta["batch"] ?? ""
+  if batch != "" and batch_cancelled(w.store, batch) {
+    return Before(Outcome("skip", "", 0, ""), locks, job)
+  }
+
+  if not sequence_turn(w.store, j)? {
+    return Before(Outcome("snooze", "waiting for the job before it in its sequence", 500, ""), locks, job)
+  }
+
+  if j.meta.has("group_of") {
+    match group_payload(w.store, j)? {
+      some(p) -> job.payload = p
+      none -> return Before(Outcome("skip", "", 0, ""), locks, job)
+    }
+  }
+
+  let overlap = j.meta["overlap"] ?? ""
+  if overlap != "" {
+    let c = need_coord(w.store, "without_overlapping")?
+    let lock = c.lock
+    if not lock("binx.overlap:{overlap}", j.timeout_ms + 60_000)? {
+      return Before(Outcome("snooze", "another job of `{overlap}` is running", 1000, ""), locks, job)
+    }
+    locks.push("binx.overlap:{overlap}")
+  }
+
+  for l in w.limits {
+    if l.kind != j.kind {
+      continue
+    }
+    let c = need_coord(w.store, "a limit")?
+    let now = time.now().unix_ms()
+    if l.how == "rate" {
+      let window = now / l.per_ms
+      let add = c.add
+      if add("binx.rate:{l.kind}:{window}", 1, l.per_ms * 2)? > l.n {
+        let wait = (window + 1) * l.per_ms - now
+        return Before(Outcome("snooze", "over its limit of {l.n} per {l.per_ms} ms", wait, ""), locks, job)
+      }
+    } else if l.how == "errors" {
+      let get = c.get
+      if number_of(get("binx.errors:{l.kind}")?) >= l.n {
+        return Before(Outcome("snooze", "too many failures of `{l.kind}` lately", l.per_ms, ""), locks, job)
+      }
+    } else {
+      let lock = c.lock
+      var place = ""
+      for i in 0..l.n {
+        if place == "" and lock("binx.running:{l.kind}:{i}", j.timeout_ms + 60_000)? {
+          place = "binx.running:{l.kind}:{i}"
+        }
+      }
+      if place == "" {
+        return Before(Outcome("snooze", "{l.n} of `{l.kind}` already running", 1000, ""), locks, job)
+      }
+      locks.push(place)
+    }
+  }
+  Before(none_yet, locks, job)
+}
+
+// The handler, with the trace of the request that pushed the job, inside
+// the worker's `around`s.
+private fn run_handler(w: Worker, j: Job, out: Channel[Outcome]) {
+  process.put("binx.queue.worker", w.id)
+  process.remove("binx.queue.result")
+  let parts = j.trace.split("/")
+  if parts.len() == 3 {
+    process.put("observe.trace", parts[0])
+    process.put("observe.span", parts[1])
+    process.put("observe.sampled", parts[2])
+  }
+
+  var run: fn(Job) -> ! = fn(x: Job) -> ! { NotFound("no handler for `{x.kind}` in this worker") }
+  for h in w.handlers {
+    if h.kind == j.kind {
+      run = h.run
+    }
+  }
+  // The last `around` added runs innermost.
+  var i = w.arounds.len() - 1
+  while i >= 0 {
+    let a = w.arounds[i]
+    if a.kind == "" or a.kind == j.kind {
+      let inner = run
+      let f = a.f
+      run = fn(x: Job) -> ! { f(x, inner) }
+    }
+    i -= 1
+  }
+
+  let result = process.get("binx.queue.result") ?? ""
+  match run(j) {
+    ok -> out.send(Outcome("ok", "", 0, process.get("binx.queue.result") ?? result))
+    err(e) -> out.send(outcome_of(e))
+  }
+}

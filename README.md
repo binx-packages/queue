@@ -458,7 +458,7 @@ fn test_an_order_sends_a_receipt() -> ! {
 
 ## Writing a store
 
-A store is a value made of functions (`push`, `claim`, `finish`, `find`, `list`, `change`, `clear`, `counts`, `rescue`, `prune`, `wake`, `close`), plus locks and counters (`Coord`) if it can keep them: see `queue.Store` in [queue.bx](queue.bx). A backend package makes one, and proves it behaves like the others with one call in its tests:
+A store is a value made of functions (`push`, `claim`, `finish`, `find`, `list`, `change`, `clear`, `counts`, `rescue`, `prune`, `wake`, `close`), plus locks and counters (`Coord`) if it can keep them: see `queue.Store` in [stores/stores.bx](stores/stores.bx). A backend package makes one, and proves it behaves like the others with one call in its tests:
 
 ```binx
 fn test_my_store() -> ! {

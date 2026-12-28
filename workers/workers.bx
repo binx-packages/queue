@@ -1,0 +1,298 @@
+/*
+  A worker: what it handles, the queues it serves, its limits and its
+  schedules; starting it, and running what's due here.
+*/
+
+import cron
+import crypto
+import process
+import time
+import jobs.jobs.{Job}
+import jobs.managing.{paused}
+import stores.stores.{Store, need_coord}
+import workers.attempts.{attempt}
+import workers.events.{Event}
+import workers.fetching.{fetch, forward, housekeeping, keep_progress}
+import workers.running.{Running}
+import workers.schedules.{Scheduled, schedule}
+
+// What a worker runs for one kind of job.
+type Handler {
+  kind: String
+  run: fn(Job) -> !
+}
+
+// Queues a worker serves together, in order (the first is emptied first),
+// and how many of their jobs run at once.
+type Served {
+  names: List[String]
+  concurrency: Int
+}
+
+// Code around every job (`kind` ""), or the jobs of one kind: Laravel's
+// job middleware. It calls `next(j)` to run the job, or doesn't.
+type Around {
+  kind: String
+  f: fn(Job, fn(Job) -> !) -> !
+}
+
+/*
+  A limit on one kind of job, for every worker together:
+
+    "rate"     at most n started per window of per_ms
+    "at_most"  at most n running at once
+    "errors"   after n failures in a window of per_ms, wait for the
+               window to end before trying more (a service that's down
+               isn't hammered)
+*/
+type Limit {
+  kind: String
+  how: String
+  n: Int
+  per_ms: Int
+}
+
+type Worker {
+  store: Store
+  id: String
+  handlers: List[Handler]
+  queues: List[Served]
+  schedules: List[Scheduled]
+  zone: time.Zone
+  poll_ms: Int
+  keep_done_ms: Int
+  arounds: List[Around]
+  limits: List[Limit]
+  listeners: List[fn(Event)]
+  save_ms: Int = 30_000
+
+  // Runs `f` for jobs of this kind. A job whose kind has no handler fails,
+  // and is tried again: a newer worker may know it.
+  fn handle(self, kind: String, f: fn(Job) -> !) -> Worker {
+    var w = self
+    w.handlers.push(Handler(kind, f))
+    w
+  }
+
+  // Serves this queue, with up to `concurrency` of its jobs at once.
+  // Without any, a worker serves "default", 10 at once.
+  fn serve(self, name: String, concurrency: Int) -> Worker {
+    var w = self
+    w.queues.push(Served([name], concurrency))
+    w
+  }
+
+  // Serves these queues with `concurrency` places between them, the first
+  // before the next: `["high", "default", "low"]` runs "low" only when the
+  // others are empty (Laravel's `--queue=high,default,low`).
+  fn serve_in_order(self, names: List[String], concurrency: Int) -> Worker {
+    var w = self
+    w.queues.push(Served(names, concurrency))
+    w
+  }
+
+  // Wraps every job: `f(j, next)` runs before and after `next(j)`.
+  fn around(self, f: fn(Job, fn(Job) -> !) -> !) -> Worker {
+    var w = self
+    w.arounds.push(Around("", f))
+    w
+  }
+
+  // Wraps the jobs of one kind.
+  fn around_kind(self, kind: String, f: fn(Job, fn(Job) -> !) -> !) -> Worker {
+    var w = self
+    w.arounds.push(Around(kind, f))
+    w
+  }
+
+  // At most `n` jobs of `kind` start per `per_ms`, across every worker;
+  // the others wait their turn (without using a try).
+  fn limit(self, kind: String, n: Int, per_ms: Int) -> Worker {
+    var w = self
+    w.limits.push(Limit(kind, "rate", n, per_ms))
+    w
+  }
+
+  // At most `n` jobs of `kind` run at once, across every worker.
+  fn at_most(self, kind: String, n: Int) -> Worker {
+    var w = self
+    w.limits.push(Limit(kind, "at_most", n, 0))
+    w
+  }
+
+  // After `n` failures of `kind` within `per_ms`, its jobs wait until that
+  // time has passed (Laravel's ThrottlesExceptions).
+  fn throttle_errors(self, kind: String, n: Int, per_ms: Int) -> Worker {
+    var w = self
+    w.limits.push(Limit(kind, "errors", n, per_ms))
+    w
+  }
+
+  // Calls `f` for every job that ends an attempt: see Event.
+  fn on_event(self, f: fn(Event)) -> Worker {
+    var w = self
+    w.listeners.push(f)
+    w
+  }
+
+  // Pushes `j` on this cron schedule ("*/5 * * * *": every 5 minutes), in
+  // UTC unless `in_zone` says otherwise. Several workers can have the same
+  // schedule: each time is pushed once.
+  fn every(self, rule: String, j: Job) -> Worker! {
+    self.every_with(rule, j, cron.Settings())
+  }
+
+  // The same with the settings of the `cron` package: a zone for this
+  // schedule alone, and what happens on the nights the clocks change.
+  fn every_with(self, rule: String, j: Job, settings: cron.Settings) -> Worker! {
+    let read = cron.rule_with(rule, settings)?
+    if read.every_seconds() > 0 {
+      return Invalid("queue: \"{rule}\" counts from the moment each worker starts, so two workers would push twice: say when, as in \"*/5 * * * *\"")
+    }
+    var w = self
+    w.schedules.push(Scheduled(read, j))
+    w
+  }
+
+  // The time zone the schedules are read in.
+  fn in_zone(self, zone: time.Zone) -> Worker {
+    var w = self
+    w.zone = zone
+    w
+  }
+
+  // How often to look for jobs without being told (jobs that become due, a
+  // store that can't tell): 1000 ms by default.
+  fn poll_every(self, ms: Int) -> Worker {
+    var w = self
+    w.poll_ms = ms
+    w
+  }
+
+  // How long to try to save how a job ended when the store can't take it (30
+  // seconds by default): one that can't be saved runs again later. 0 tries once.
+  fn save_for(self, ms: Int) -> Worker {
+    var w = self
+    w.save_ms = ms
+    w
+  }
+
+  // How long done and cancelled jobs are kept (a day by default): their
+  // unique keys stay taken for that long.
+  fn keep_done(self, ms: Int) -> Worker {
+    var w = self
+    w.keep_done_ms = ms
+    w
+  }
+
+  // Starts working, in processes of its own; `running.stop()` ends them.
+  fn start(self) -> Running! {
+    let w = self.checked()?
+    var names: List[String] = []
+    for q in w.queues {
+      for n in q.names {
+        names.push(n)
+      }
+    }
+    let wake_fn = w.store.wake
+    let wake = wake_fn(names)?
+
+    var procs: List[Process] = []
+    var quits: List[Channel[Int]] = []
+    var wakes: List[Channel[Int]] = []
+    for q in w.queues {
+      let quit: Channel[Int] = channel(1)
+      // Room for many pushes at once; the fetcher takes them all.
+      let ping: Channel[Int] = channel(256)
+      quits.push(quit)
+      wakes.push(ping)
+      procs.push(spawn fetch(w, q, ping, quit))
+    }
+    var helpers: List[Process] = []
+    match wake {
+      some(wk) -> helpers.push(spawn forward(wk.ch, w.queues, wakes))
+      none -> {}
+    }
+    helpers.push(spawn housekeeping(w))
+    helpers.push(spawn keep_progress(w.store, w.id))
+    for s in w.schedules {
+      helpers.push(spawn schedule(w, s))
+    }
+    Running(procs, helpers, quits, wake)
+  }
+
+  // Works until the program ends. The worker's processes are linked to the
+  // one that calls `run`: stopping it stops them, and a crash in them stops
+  // it (so a supervisor around `run` can start it again).
+  fn run(self) -> ! {
+    let r = self.start()?
+    for p in r.fetchers {
+      process.link(p)
+    }
+    for p in r.helpers {
+      process.link(p)
+    }
+    r.wait()
+  }
+
+  // Runs every job that's due, here, until none is left, then gives how
+  // many ran: for tests and scripts (Oban's drain_queue). Schedules don't
+  // run; jobs pushed by the jobs (a chain's next) do.
+  fn drain(self) -> Int! {
+    let w = self.checked()?
+    let claim = w.store.claim
+    var ran = 0
+    var more = true
+    while more {
+      more = false
+      for q in w.queues {
+        for name in q.names {
+          if paused(w.store, name)? {
+            continue
+          }
+          for j in claim(name, q.concurrency)? {
+            let done: Channel[Int] = channel(1)
+            attempt(w, j, done)
+            ran += 1
+            more = true
+          }
+        }
+      }
+    }
+    ran
+  }
+
+  // The worker as it will run: a queue to serve, and limits that make sense.
+  private fn checked(self) -> Worker! {
+    var w = self
+    if w.queues.len() == 0 {
+      w.queues.push(Served(["default"], 10))
+    }
+    for q in w.queues {
+      if q.concurrency < 1 {
+        return Invalid("queue: `{q.names.join(",")}` needs at least 1 job at a time, got {q.concurrency}")
+      }
+      if q.names.len() == 0 {
+        return Invalid("queue: serve_in_order needs at least one queue")
+      }
+    }
+    if w.poll_ms < 10 {
+      return Invalid("queue: poll at most every 10 ms, got {w.poll_ms}")
+    }
+    for l in w.limits {
+      if l.n < 1 {
+        return Invalid("queue: a limit on `{l.kind}` needs at least 1, got {l.n}")
+      }
+      if l.how != "at_most" and l.per_ms < 1 {
+        return Invalid("queue: a limit on `{l.kind}` needs a time of at least 1 ms, got {l.per_ms}")
+      }
+      need_coord(w.store, "a limit on `{l.kind}`")?
+    }
+    w
+  }
+}
+
+// A worker for the jobs of `s`.
+fn worker(s: Store) -> Worker {
+  Worker(s, crypto.random_bytes(8).hex(), [], [], [], time.utc_zone(), 1000, 86_400_000, [], [], [])
+}

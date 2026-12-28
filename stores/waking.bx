@@ -1,0 +1,53 @@
+/*
+  Waking the workers of this program when a job is pushed, for a store
+  that can't tell them itself.
+*/
+
+import jobs.jobs.{listed}
+
+enum HubAsk {
+  Watch(id: String, names: List[String], ch: Channel[String])
+  Unwatch(id: String)
+  Tell(queue: String)
+  Stop
+}
+
+type Watcher {
+  id: String
+  names: List[String]
+  ch: Channel[String]
+}
+
+// The workers waiting on a store, told of each job pushed to their queues.
+fn wake_hub(box: Channel[HubAsk]) {
+  var watching: List[Watcher] = []
+  for a in box {
+    match a {
+      Watch(id, names, ch) -> watching.push(Watcher(id, names, ch))
+      Unwatch(id) -> {
+        var kept: List[Watcher] = []
+        for w in watching {
+          if w.id == id {
+            w.ch.close()
+          } else {
+            kept.push(w)
+          }
+        }
+        watching = kept
+      }
+      Tell(q) -> {
+        for w in watching {
+          if listed(w.names, q) {
+            w.ch.send(q)
+          }
+        }
+      }
+      Stop -> {
+        for w in watching {
+          w.ch.close()
+        }
+        return
+      }
+    }
+  }
+}

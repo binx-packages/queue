@@ -1,0 +1,254 @@
+/*
+  A job: what to do, with what, and how; and a job as text.
+*/
+
+import json
+import process
+import time
+
+/*
+  A job: what to do (`kind`, the name a worker handles), with what
+  (`payload`, usually JSON), and how. Built with `queue.job(...)` and its
+  methods; a worker gives it to the handler with `id` and `attempt` set.
+*/
+type Job {
+  id: Int
+  kind: String
+  payload: String
+  queue: String
+  priority: Int          // 0 first, then 1, ...
+  attempt: Int           // 1 the first time it runs
+  max_attempts: Int
+  timeout_ms: Int        // how long one attempt may take
+  delay_ms: Int          // from now, when pushed
+  at_ms: Int             // or at this moment (Unix ms); 0 for none
+  unique_key: String?
+  trace: String          // the trace of the request that pushed it
+
+  // Unique jobs: kept unique for this long (0: until done, and a day
+  // after), or only until they start.
+  unique_for_ms: Int
+  unique_until_start: Bool
+
+  // Trying again: waits in ms (the last one repeats; empty: the default
+  // curve), a moment after which it isn't tried again (Unix ms, 0: none),
+  // and how many real errors it may have (0: any number, up to its tries).
+  backoff_ms: List[Int]
+  retry_until_ms: Int
+  max_exceptions: Int
+  exceptions: Int
+  fail_on_timeout: Bool
+
+  // What the queue itself remembers with the job: its chain, its batch,
+  // its workflow, its group, its sequence. Kept by every store.
+  meta: Map[String, String]
+
+  // In another queue than "default" (workers choose the queues they serve).
+  fn on_queue(self, name: String) -> Job {
+    var j = self
+    j.queue = name
+    j
+  }
+
+  // Not before `ms` milliseconds from now.
+  fn delay(self, ms: Int) -> Job {
+    var j = self
+    j.delay_ms = ms
+    j
+  }
+
+  // Not before this moment.
+  fn at(self, when: time.Time) -> Job {
+    var j = self
+    j.at_ms = when.unix_ms()
+    j
+  }
+
+  // Pushing it again with the same key does nothing while it waits, runs,
+  // or is done and kept (a day by default): a payment is charged once.
+  fn unique_by(self, key: String) -> Job {
+    var j = self
+    j.unique_key = key
+    j
+  }
+
+  // Unique for `ms` from when it's pushed, whatever happens to it.
+  fn unique_for(self, key: String, ms: Int) -> Job {
+    var j = self.unique_by(key)
+    j.unique_for_ms = ms
+    j
+  }
+
+  // Unique only while it waits: once it starts, the same job can be pushed
+  // again (Laravel's ShouldBeUniqueUntilProcessing).
+  fn unique_until_started(self, key: String) -> Job {
+    var j = self.unique_by(key)
+    j.unique_until_start = true
+    j
+  }
+
+  // 0 runs first (the default), then 1, 2, ...
+  fn with_priority(self, n: Int) -> Job {
+    var j = self
+    j.priority = n
+    j
+  }
+
+  // How many attempts before it's set aside as dead (20 by default).
+  fn tries(self, n: Int) -> Job {
+    var j = self
+    j.max_attempts = n
+    j
+  }
+
+  // How long one attempt may run (15 minutes by default) before it's
+  // stopped and counted as failed.
+  fn with_timeout(self, ms: Int) -> Job {
+    var j = self
+    j.timeout_ms = ms
+    j
+  }
+
+  // Waits between tries, in ms: `[10_000, 60_000, 300_000]` waits 10 s,
+  // then a minute, then 5 minutes for every later try.
+  fn backoff(self, ms: List[Int]) -> Job {
+    var j = self
+    j.backoff_ms = ms
+    j
+  }
+
+  // Tried again as long as it's before this moment, however many tries
+  // that takes.
+  fn retry_until(self, when: time.Time) -> Job {
+    var j = self
+    j.retry_until_ms = when.unix_ms()
+    j.max_attempts = 1_000_000
+    j
+  }
+
+  // Dead after `n` real errors, however many times it was released.
+  fn max_errors(self, n: Int) -> Job {
+    var j = self
+    j.max_exceptions = n
+    j
+  }
+
+  // Dead at once when it takes too long, instead of tried again.
+  fn fail_when_too_long(self) -> Job {
+    var j = self
+    j.fail_on_timeout = true
+    j
+  }
+
+  // While a job of `key` runs, others of `key` wait (Laravel's
+  // WithoutOverlapping): two imports of one file never run together.
+  fn without_overlapping(self, key: String) -> Job {
+    var j = self
+    j.meta["overlap"] = key
+    j
+  }
+
+  // Only one job of `key` runs at a time, in the order they were pushed
+  // (a customer's orders, an account's ledger).
+  fn in_sequence(self, key: String) -> Job {
+    var j = self
+    j.meta["sequence"] = key
+    j
+  }
+
+  /*
+    Collected with the others of `key`, and run as one: `wait_ms` after
+    the first arrives, or as soon as there are `max`. The handler gets a
+    JSON list of their payloads (100 "notify" jobs become one digest).
+  */
+  fn grouped(self, key: String, wait_ms: Int, max: Int) -> Job {
+    var j = self
+    j.meta["group"] = key
+    j.meta["group_wait"] = "{wait_ms}"
+    j.meta["group_max"] = "{max}"
+    j
+  }
+}
+
+// A job to push: `kind` is what a worker's handler is named for.
+fn job(kind: String, payload: String) -> Job {
+  Job(0, kind, payload, "default", 0, 0, 20, 900_000, 0, 0, none, current_trace(),
+    0, false, [], 0, 0, 0, false, {})
+}
+
+// A job as text (JSON), for stores that keep jobs as messages.
+fn encode(j: Job) -> String {
+  json.encode(j)
+}
+
+// A job from `encode`'s text.
+fn decode(text: String) -> Job! {
+  let j: Job? = json.decode(text)
+  match j {
+    some(found) -> found
+    none -> Invalid("queue: not a job: {short(text)}")
+  }
+}
+
+// When a job pushed at `now` (Unix ms) first runs.
+fn first_run(j: Job, now: Int) -> Int {
+  if j.at_ms > 0 {
+    return j.at_ms
+  }
+  now + j.delay_ms
+}
+
+// A job that can't be pushed as it is.
+fn check(j: Job) -> ! {
+  if j.kind.trim() == "" {
+    return Invalid("queue: a job needs a kind, the name its handler has")
+  }
+  if j.queue.trim() == "" {
+    return Invalid("queue: a job's queue can't be empty")
+  }
+  if j.max_attempts < 1 {
+    return Invalid("queue: a job needs at least 1 try, got {j.max_attempts}")
+  }
+  if j.timeout_ms < 1 {
+    return Invalid("queue: a job's time limit must be positive, got {j.timeout_ms} ms")
+  }
+  if j.delay_ms < 0 {
+    return Invalid("queue: a delay can't be negative, got {j.delay_ms} ms")
+  }
+  if j.unique_for_ms < 0 {
+    return Invalid("queue: a uniqueness time can't be negative, got {j.unique_for_ms} ms")
+  }
+  for ms in j.backoff_ms {
+    if ms < 0 {
+      return Invalid("queue: a backoff can't be negative, got {ms} ms")
+    }
+  }
+}
+
+private fn short(text: String) -> String {
+  if text.len() <= 80 {
+    return text
+  }
+  text.slice(0, 80) + "..."
+}
+
+// The trace this process belongs to (from the observe package's process
+// values), so the job's spans join the request that pushed it.
+private fn current_trace() -> String {
+  let trace = process.get("observe.trace") ?? ""
+  let span = process.get("observe.span") ?? ""
+  if trace == "" or span == "" {
+    return ""
+  }
+  "{trace}/{span}/{process.get("observe.sampled") ?? "1"}"
+}
+
+// Whether `x` is one of `xs`.
+fn listed(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}

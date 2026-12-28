@@ -1,0 +1,152 @@
+/*
+  The processes of a started worker: taking jobs from the store, and the
+  work beside it (stuck jobs, old ones, progress).
+*/
+
+import time
+import jobs.answers.{Progress}
+import jobs.jobs.{listed}
+import jobs.managing.{paused}
+import stores.stores.{Store}
+import workers.attempts.{attempt}
+import workers.workers.{Served, Worker}
+
+// One set of queues: takes ready jobs, up to its concurrency, and runs each
+// in a process of its own.
+fn fetch(w: Worker, q: Served, wake: Channel[Int], quit: Channel[Int]) {
+  let done: Channel[Int] = channel(q.concurrency)
+  let claim = w.store.claim
+  var busy = 0
+
+  while true {
+    // Finished ones free their places.
+    while got_one(done, 0) {
+      busy -= 1
+    }
+
+    // Asked to stop: no more jobs; the running ones get until the end.
+    match quit.receive_within(0).value() {
+      some(ms) -> {
+        let until = time.now_ms() + ms
+        while busy > 0 and time.now_ms() < until {
+          if got_one(done, 50) {
+            busy -= 1
+          }
+        }
+        return
+      }
+      none -> {}
+    }
+
+    var room = q.concurrency - busy
+    var got = 0
+    var failed = false
+    for name in q.names {
+      if room <= 0 {
+        break
+      }
+      let stopped = paused(w.store, name) catch _ { false }
+      if stopped {
+        continue
+      }
+      match claim(name, room) {
+        ok(jobs) -> for j in jobs {
+          busy += 1
+          got += 1
+          room -= 1
+          spawn attempt(w, j, done)
+        }
+        err(e) -> {
+          print("queue: couldn't take jobs from `{name}`: {e.message}")
+          failed = true
+        }
+      }
+    }
+
+    // Took all it could: there may be more. Otherwise wait for a push, a
+    // place to free up, or the next look.
+    if failed {
+      time.sleep(w.poll_ms)
+    } else if room > 0 or got == 0 {
+      if got_one(done, 0) {
+        busy -= 1
+      } else {
+        wait_for(wake, done, quit, w.poll_ms, busy)
+      }
+    }
+  }
+}
+
+// Waits for a push, a finished job or a stop, at most `ms`; a finished one
+// or a stop is put back for the loop.
+private fn wait_for(wake: Channel[Int], done: Channel[Int], quit: Channel[Int], ms: Int, busy: Int) {
+  let until = time.now_ms() + ms
+  while time.now_ms() < until {
+    if got_one(wake, 0) {
+      // Every push that arrived meanwhile: one look finds them all.
+      while got_one(wake, 0) {
+      }
+      return
+    }
+    if busy > 0 and got_one(done, 0) {
+      done.send(1)
+      return
+    }
+    match quit.receive_within(0).value() {
+      some(n) -> {
+        quit.send(n)
+        return
+      }
+      none -> {}
+    }
+    if got_one(wake, 20) {
+      return
+    }
+  }
+}
+
+// Did a message arrive on `ch` within `ms`?
+private fn got_one(ch: Channel[Int], ms: Int) -> Bool {
+  match ch.receive_within(ms).value() {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// Pushes to the set of queues they're about.
+fn forward(names: Channel[String], queues: List[Served], wakes: List[Channel[Int]]) {
+  for n in names {
+    var i = 0
+    while i < queues.len() {
+      if listed(queues[i].names, n) {
+        wakes[i].send(1)
+      }
+      i += 1
+    }
+  }
+}
+
+// Every minute: jobs whose worker stopped answering are tried again (or set
+// aside), and old done jobs are removed.
+fn housekeeping(w: Worker) {
+  let rescue = w.store.rescue
+  let prune = w.store.prune
+  while true {
+    rescue(60_000) catch e {
+      print("queue: couldn't rescue stuck jobs: {e.message}")
+    }
+    prune(w.keep_done_ms) catch e {
+      print("queue: couldn't remove old jobs: {e.message}")
+    }
+    time.sleep(60_000)
+  }
+}
+
+// Progress sent by handlers (queue.progress), to the store.
+fn keep_progress(s: Store, id: String) {
+  let ch: Channel[Progress] = channel_named("binx.queue.progress.{id}")
+  let touch = s.touch
+  for p in ch {
+    touch(p.id, p.text) catch _ {}
+  }
+}

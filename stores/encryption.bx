@@ -1,0 +1,153 @@
+/*
+  What jobs carry, encrypted before a store keeps it.
+*/
+
+import base64
+import crypto
+import jobs.jobs.{Job}
+import stores.stores.{Finish, State, Store, Stored}
+
+extend Store {
+  /*
+    The same store, with what jobs carry encrypted (AES-256-GCM) with
+    `key` (32 bytes) before it's stored, and opened when it's read back:
+    payloads, the jobs a chain will push next, payloads gathered for a
+    group, and the results jobs save. Queue names, kinds, unique keys and
+    errors stay readable, for the dashboard and for finding jobs.
+
+    Call it last: `queue.on_postgres(url)?.with_coord(redis_coord).encrypted(key)?`.
+    Jobs pushed before encryption was turned on still open; a payload
+    sealed with another key, or changed, fails with Invalid.
+  */
+  fn encrypted(self, key: Bytes) -> Store! {
+    if key.len() != 32 {
+      return Invalid("queue: an encryption key is 32 bytes, got {key.len()}")
+    }
+    var s = self
+    let push = self.push
+    let claim = self.claim
+    let finish = self.finish
+    let find = self.find
+    let list = self.list
+
+    s.push = fn(jobs: List[Job]) -> List[Int]! {
+      var sealed: List[Job] = []
+      for j in jobs {
+        sealed.push(seal_job(key, j))
+      }
+      push(sealed)
+    }
+
+    s.claim = fn(name: String, n: Int) -> List[Job]! {
+      var opened: List[Job] = []
+      for j in claim(name, n)? {
+        opened.push(unseal_job(key, j)?)
+      }
+      opened
+    }
+
+    s.finish = fn(j: Job, f: Finish) -> ! {
+      var x = f
+      if f.result != "" {
+        x.result = seal(key, f.result)
+      }
+      finish(seal_job(key, j), x)
+    }
+
+    s.find = fn(id: Int) -> Stored?! {
+      match find(id)? {
+        none -> none
+        some(st) -> unseal_stored(key, st)?
+      }
+    }
+
+    s.list = fn(state: State?, name: String, n: Int) -> List[Stored]! {
+      var opened: List[Stored] = []
+      for st in list(state, name, n)? {
+        opened.push(unseal_stored(key, st)?)
+      }
+      opened
+    }
+
+    match self.coord {
+      none -> {}
+      some(c) -> {
+        var sc = c
+        let append = c.append
+        let shift = c.shift
+        let take = c.take
+        sc.append = fn(k: String, value: String, ms: Int) -> Int! {
+          append(k, seal(key, value), ms)
+        }
+        sc.shift = fn(k: String) -> String?! {
+          match shift(k)? {
+            none -> none
+            some(v) -> unseal(key, v)?
+          }
+        }
+        sc.take = fn(k: String) -> List[String]! {
+          var out: List[String] = []
+          for v in take(k)? {
+            out.push(unseal(key, v)?)
+          }
+          out
+        }
+        s.coord = sc
+      }
+    }
+    s
+  }
+}
+
+private fn seal(key: Bytes, text: String) -> String {
+  let nonce = crypto.random_bytes(12)
+  let sealed = crypto.aes256_gcm_seal(key, nonce, text.to_bytes(), "binx-queue".to_bytes())
+  "enc1:" + base64.encode(nonce + sealed)
+}
+
+// A job with its payload and its chain sealed.
+private fn seal_job(key: Bytes, j: Job) -> Job {
+  var x = j
+  x.payload = seal(key, j.payload)
+  match j.meta["chain"] {
+    some(c) -> x.meta["chain"] = seal(key, c)
+    none -> {}
+  }
+  x
+}
+
+private fn unseal_job(key: Bytes, j: Job) -> Job! {
+  var x = j
+  x.payload = unseal(key, j.payload)?
+  match j.meta["chain"] {
+    some(c) -> x.meta["chain"] = unseal(key, c)?
+    none -> {}
+  }
+  x
+}
+
+private fn unseal_stored(key: Bytes, st: Stored) -> Stored! {
+  var x = st
+  x.payload = unseal(key, st.payload)?
+  x.result = unseal(key, st.result)?
+  match st.meta["chain"] {
+    some(c) -> x.meta["chain"] = unseal(key, c)?
+    none -> {}
+  }
+  x
+}
+
+private fn unseal(key: Bytes, text: String) -> String! {
+  if not text.starts_with("enc1:") {
+    // Pushed before encryption was turned on.
+    return text
+  }
+  let raw = base64.decode(text.slice(5, text.len())) ?? "".to_bytes()
+  if raw.len() < 28 {
+    return Invalid("queue: an encrypted payload that's too short")
+  }
+  match crypto.aes256_gcm_open(key, raw.slice(0, 12), raw.slice(12, raw.len()), "binx-queue".to_bytes()) {
+    some(b) -> b.to_string() ?? ""
+    none -> Invalid("queue: a payload that doesn't open with this key (another key, or changed)")
+  }
+}

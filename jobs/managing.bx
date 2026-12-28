@@ -1,0 +1,177 @@
+/*
+  Pushing jobs, and what people do to them after: finding, retrying,
+  cancelling and deleting them, counting them, pausing their queue.
+*/
+
+import flows.groups.{gather}
+import flows.sequences.{sequence_moves_on}
+import jobs.jobs.{Job, check}
+import stores.stores.{State, Store, Stored, need_coord}
+
+/*
+  Pushes `j` to the store: its id. A unique job already waiting gives the
+  id of the one that waits. On the PostgreSQL store, a store made with
+  `queue.postgres(tx)` pushes in that transaction.
+*/
+fn push(s: Store, j: Job) -> Int! {
+  let ids = push_all(s, [j])?
+  ids[0]
+}
+
+// Pushes several jobs at once (one round trip on most stores): their ids,
+// in the same order.
+fn push_all(s: Store, jobs: List[Job]) -> List[Int]! {
+  var plain: List[Job] = []
+  var at: List[Int] = []
+  var ids: List[Int] = []
+  for j in jobs {
+    check(j)?
+    ids.push(0)
+  }
+
+  var i = 0
+  while i < jobs.len() {
+    let j = jobs[i]
+    if j.meta.has("group") {
+      ids[i] = gather(s, j)?
+    } else {
+      var x = j
+      if j.meta.has("sequence") {
+        let c = need_coord(s, "a job in sequence")?
+        let add = c.add
+        let n = add("binx.seq:{j.meta["sequence"] ?? ""}:pushed", 1, 0)?
+        x.meta["sequence_n"] = "{n}"
+      }
+      plain.push(x)
+      at.push(i)
+    }
+    i += 1
+  }
+
+  if plain.len() > 0 {
+    let push = s.push
+    let got = push(plain)?
+    var k = 0
+    while k < got.len() {
+      ids[at[k]] = got[k]
+      k += 1
+    }
+  }
+  ids
+}
+
+// One job, as the store keeps it: none if there's no such job.
+fn find(s: Store, id: Int) -> Stored?! {
+  let find = s.find
+  find(id)
+}
+
+// Jobs in a state (none for all), of a queue ("" for all), oldest first, at
+// most `n`: `queue.list(store, queue.Dead, "emails", 50)`.
+fn list(s: Store, state: State?, queue_name: String, n: Int) -> List[Stored]! {
+  let list = s.list
+  list(state, queue_name, n)
+}
+
+// The jobs that failed every try, oldest first, at most `n`.
+fn dead(s: Store, n: Int) -> List[Stored]! {
+  list(s, stores.Dead, "", n)
+}
+
+// Runs a dead or cancelled job again, from its first try: whether it was
+// one.
+fn retry(s: Store, id: Int) -> Bool! {
+  let change = s.change
+  change(id, stores.Retry)
+}
+
+// Retries every dead job of a queue ("" for all): how many.
+fn retry_all(s: Store, queue_name: String) -> Int! {
+  var n = 0
+  for st in list(s, stores.Dead, queue_name, 1_000_000)? {
+    if retry(s, st.id)? {
+      n += 1
+    }
+  }
+  n
+}
+
+// Cancels a job that waits: whether it was waiting. One in a sequence
+// lets the next go.
+fn cancel(s: Store, id: Int) -> Bool! {
+  let found = find(s, id)?
+  let change = s.change
+  let done = change(id, stores.Cancel)?
+  if done {
+    match found {
+      some(st) -> sequence_moves_on(s, st.meta)
+      none -> {}
+    }
+  }
+  done
+}
+
+// Deletes a job that isn't running: whether there was one.
+fn delete(s: Store, id: Int) -> Bool! {
+  let found = find(s, id)?
+  let change = s.change
+  let done = change(id, stores.Delete)?
+  if done {
+    match found {
+      some(st) -> {
+        if st.state == stores.Ready {
+          sequence_moves_on(s, st.meta)
+        }
+      }
+      none -> {}
+    }
+  }
+  done
+}
+
+// Removes a queue's jobs ("" for every queue) in a state (none for every
+// state but InProgress): how many. `queue.clear(store, "emails",
+// queue.Dead)` empties the dead jobs of "emails".
+fn clear(s: Store, queue_name: String, state: State?) -> Int! {
+  let clear = s.clear
+  clear(queue_name, state)
+}
+
+// How many jobs each queue has in each state: {"emails/ready": 3, ...}.
+fn counts(s: Store) -> Map[String, Int]! {
+  let counts = s.counts
+  counts()
+}
+
+// How many jobs of `queue_name` wait to run.
+fn size(s: Store, queue_name: String) -> Int! {
+  (counts(s)?)["{queue_name}/ready"] ?? 0
+}
+
+// Stops the workers of every program from taking jobs of `queue_name`
+// (the running ones finish); `resume` lets them again.
+fn pause(s: Store, queue_name: String) -> ! {
+  let c = need_coord(s, "pausing a queue")?
+  let set = c.set
+  set("binx.paused:{queue_name}", "1", 0)
+}
+
+fn resume(s: Store, queue_name: String) -> ! {
+  let c = need_coord(s, "pausing a queue")?
+  let forget = c.forget
+  forget("binx.paused:{queue_name}")
+}
+
+// Whether `queue_name` is paused.
+fn paused(s: Store, queue_name: String) -> Bool! {
+  match s.coord {
+    none -> false
+    some(c) -> {
+      let get = c.get
+      match get("binx.paused:{queue_name}")? {
+        some(_) -> true
+        none -> false
+      }
+    }
+  }
+}

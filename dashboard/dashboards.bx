@@ -1,0 +1,96 @@
+/*
+  The dashboard: who may see it, and what each address answers.
+*/
+
+import http
+import json
+import dashboard.pages.{page}
+import jobs.managing.{cancel, counts, delete, list, pause, resume, retry, retry_all}
+import stores.stores.{State, Store, state_from}
+
+/*
+  A dashboard of the store's jobs, for an http server: how many wait, run,
+  are done or dead in each queue, the latest dead jobs with their errors,
+  and buttons to retry, cancel or delete jobs and pause queues (Laravel
+  Horizon's, without its own server).
+
+    let board = queue.dashboard(store, "/jobs", fn(r: http.Request) -> Bool {
+      is_admin(r)                     // who may see it: your own check
+    })
+    http.serve(8080, fn(r: http.Request) -> http.Response {
+      if r.path.starts_with("/jobs") {
+        return board(r)
+      }
+      ...
+    })
+
+  `allow` decides who sees it: payloads can hold private data. Its JSON is
+  at `/jobs/api/counts` and `/jobs/api/jobs?state=dead&queue=emails`.
+  Changes are POSTs that must carry the header `X-Binx-Queue: 1`, which
+  the page's buttons send and another site's form can't.
+*/
+fn dashboard(s: Store, prefix: String, allow: fn(http.Request) -> Bool) -> fn(http.Request) -> http.Response {
+  fn(r: http.Request) -> http.Response {
+    if not allow(r) {
+      return http.text("not allowed").status(403)
+    }
+    http.answer(board(s, prefix, r))
+  }
+}
+
+private fn board(s: Store, prefix: String, r: http.Request) -> http.Response! {
+  let path = if r.path.starts_with(prefix) { r.path.slice(prefix.len(), r.path.len()) } else { r.path }
+
+  if r.method == "GET" and (path == "" or path == "/") {
+    return http.html(page(s, prefix, asked_state(r, stores.Dead)?, r.query("queue").text() ?? "")?)
+  }
+  if r.method == "GET" and path == "/api/counts" {
+    return json_response(json.encode(counts(s)?))
+  }
+  if r.method == "GET" and path == "/api/jobs" {
+    let n = r.query("n").int() ?? 50
+    return json_response(json.encode(list(s, asked_state(r, none)?, r.query("queue").text() ?? "", n)?))
+  }
+  if r.method == "POST" {
+    if (r.header("x-binx-queue") ?? "") != "1" {
+      return Forbidden("queue: a change needs the header X-Binx-Queue: 1")
+    }
+    let parts = path.split("/")
+    // ["", "jobs", "42", "retry"] or ["", "queues", "emails", "pause"]
+    if parts.len() == 4 and parts[1] == "jobs" {
+      let id = parts[2].to_int() ?? 0
+      let changed = match parts[3] {
+        "retry" -> retry(s, id)?
+        "cancel" -> cancel(s, id)?
+        "delete" -> delete(s, id)?
+        _ -> return NotFound("queue: no such change: {parts[3]}")
+      }
+      return json_response(json.encode(changed))
+    }
+    if parts.len() == 4 and parts[1] == "queues" {
+      match parts[3] {
+        "pause" -> pause(s, parts[2])?
+        "resume" -> resume(s, parts[2])?
+        "retry" -> {
+          let _ = retry_all(s, parts[2])?
+        }
+        _ -> return NotFound("queue: no such change: {parts[3]}")
+      }
+      return json_response("true")
+    }
+  }
+  NotFound("queue: nothing at {r.path}")
+}
+
+// The state a request asks for (`?state=dead`; `?state=` is all), or
+// `other`.
+private fn asked_state(r: http.Request, other: State?) -> State?! {
+  match r.query("state").text() {
+    some(text) -> if text == "" { none } else { state_from(text)? }
+    none -> other
+  }
+}
+
+private fn json_response(body: String) -> http.Response {
+  http.Response(code: 200, content_type: "application/json", body: body, headers: [])
+}

@@ -1,0 +1,253 @@
+/*
+  Batches: jobs that run at the same time, followed as one.
+*/
+
+import crypto
+import json
+import jobs.jobs.{Job, decode, encode}
+import jobs.managing.{push, push_all}
+import stores.stores.{Coord, Store, need_coord}
+
+/*
+  Jobs that run at the same time, followed as one: their progress, and
+  jobs pushed when all are done (`then`), when one fails for good
+  (`catch`), and in any case at the end (`finally`). Laravel's batches.
+
+    let id = queue.batch([queue.job("import_rows", "1-1000"), queue.job("import_rows", "1001-2000")])
+      .then(queue.job("tell_admin", "import done"))
+      .catch(queue.job("tell_admin", "import failed"))
+      .named("import march")
+      .dispatch(store)?
+
+    queue.batch_status(store, id)?     // total, pending, failed, done...
+    queue.cancel_batch(store, id)?     // jobs not started yet are skipped
+
+  The store keeps a batch's numbers with its locks and counters (a
+  memory or PostgreSQL store has them; give others `with_coord`).
+*/
+type Batch {
+  jobs: List[Job]
+  name: String
+  then_job: Job?
+  catch_job: Job?
+  finally_job: Job?
+  allow_failures: Bool
+
+  fn then(self, j: Job) -> Batch {
+    var b = self
+    b.then_job = j
+    b
+  }
+
+  fn catch(self, j: Job) -> Batch {
+    var b = self
+    b.catch_job = j
+    b
+  }
+
+  fn finally(self, j: Job) -> Batch {
+    var b = self
+    b.finally_job = j
+    b
+  }
+
+  // A name to tell it apart in the dashboard.
+  fn named(self, name: String) -> Batch {
+    var b = self
+    b.name = name
+    b
+  }
+
+  // A job that fails for good doesn't stop the batch: `then` still runs
+  // when the rest are done.
+  fn allowing_failures(self) -> Batch {
+    var b = self
+    b.allow_failures = true
+    b
+  }
+
+  // Pushes the batch: its id.
+  fn dispatch(self, s: Store) -> String! {
+    let c = need_coord(s, "a batch")?
+    let id = crypto.random_bytes(8).hex()
+    let info = BatchInfo(id, self.name, self.jobs.len(), self.allow_failures,
+      encoded(self.then_job), encoded(self.catch_job), encoded(self.finally_job))
+    let set = c.set
+    let add = c.add
+    set("binx.batch:{id}", json.encode(info), BATCH_KEPT)?
+    add("binx.batch:{id}:pending", self.jobs.len(), BATCH_KEPT)?
+
+    if self.jobs.len() == 0 {
+      // Nothing to wait for: done now.
+      batch_over(s, c, info)?
+      return id
+    }
+    var tagged: List[Job] = []
+    for j in self.jobs {
+      var x = j
+      x.meta["batch"] = id
+      tagged.push(x)
+    }
+    push_all(s, tagged)?
+    id
+  }
+}
+
+fn batch(jobs: List[Job]) -> Batch {
+  Batch(jobs, "", none, none, none, false)
+}
+
+// A batch's numbers are kept a week.
+let BATCH_KEPT = 604_800_000
+
+private fn batch_info(text: String?) -> BatchInfo? {
+  match text {
+    some(t) -> {
+      let b: BatchInfo? = json.decode(t)
+      b
+    }
+    none -> none
+  }
+}
+
+type BatchInfo {
+  id: String
+  name: String
+  total: Int
+  allow_failures: Bool
+  then_job: String
+  catch_job: String
+  finally_job: String
+}
+
+// Where a batch stands.
+type BatchStatus {
+  id: String
+  name: String
+  total: Int
+  pending: Int
+  failed: Int
+  done: Int
+  cancelled: Bool
+  finished: Bool
+  failed_ids: List[Int]
+
+  // From 0 to 100.
+  fn percent(self) -> Int {
+    if self.total == 0 {
+      return 100
+    }
+    (self.total - self.pending) * 100 / self.total
+  }
+}
+
+private fn encoded(j: Job?) -> String {
+  match j {
+    some(x) -> encode(x)
+    none -> ""
+  }
+}
+
+// Where batch `id` stands: none once it's forgotten (a week after).
+fn batch_status(s: Store, id: String) -> BatchStatus?! {
+  let c = need_coord(s, "a batch")?
+  let get = c.get
+  let raw = get("binx.batch:{id}")?
+  match raw {
+    none -> none
+    some(text) -> {
+      let found: BatchInfo? = json.decode(text)
+      let info = match found {
+        some(x) -> x
+        none -> return none
+      }
+      let pending = number_of(get("binx.batch:{id}:pending")?)
+      let failed = number_of(get("binx.batch:{id}:failed")?)
+      let cancelled = has_value(get("binx.batch:{id}:cancelled")?)
+      let finished = has_value(get("binx.batch:{id}:finished")?)
+      var ids: List[Int] = []
+      for t in (get("binx.batch:{id}:failed_ids")? ?? "").split(",") {
+        match t.to_int() {
+          some(n) -> ids.push(n)
+          none -> {}
+        }
+      }
+      BatchStatus(id, info.name, info.total, pending, failed, info.total - pending - failed,
+        cancelled, finished, ids)
+    }
+  }
+}
+
+// Its jobs that haven't started are skipped (done without running).
+fn cancel_batch(s: Store, id: String) -> ! {
+  let c = need_coord(s, "a batch")?
+  let set = c.set
+  set("binx.batch:{id}:cancelled", "1", BATCH_KEPT)
+}
+
+fn number_of(v: String?) -> Int {
+  (v ?? "0").to_int() ?? 0
+}
+
+private fn has_value(v: String?) -> Bool {
+  match v {
+    some(_) -> true
+    none -> false
+  }
+}
+
+fn batch_cancelled(s: Store, id: String) -> Bool {
+  match s.coord {
+    none -> false
+    some(c) -> {
+      let get = c.get
+      has_value(get("binx.batch:{id}:cancelled") catch _ { none })
+    }
+  }
+}
+
+// A job of batch `id` ended: done (`ok`), or failed for good.
+fn batch_step(s: Store, id: String, job_id: Int, ok: Bool) -> ! {
+  let c = need_coord(s, "a batch")?
+  let get = c.get
+  let add = c.add
+  let set = c.set
+  let info = batch_info(get("binx.batch:{id}")?) ?? BatchInfo("", "", -1, false, "", "", "")
+  if info.total < 0 {
+    return
+  }
+
+  if not ok {
+    let failed = add("binx.batch:{id}:failed", 1, BATCH_KEPT)?
+    let before = get("binx.batch:{id}:failed_ids")? ?? ""
+    set("binx.batch:{id}:failed_ids", if before == "" { "{job_id}" } else { "{before},{job_id}" }, BATCH_KEPT)?
+    if failed == 1 and info.catch_job != "" {
+      push(s, decode(info.catch_job)?)?
+    }
+  }
+  let left = add("binx.batch:{id}:pending", -1, BATCH_KEPT)?
+  if left <= 0 {
+    batch_over(s, c, info)?
+  }
+}
+
+// Every job of the batch has ended: `then` if they all worked (or
+// failures are allowed), and `finally`.
+private fn batch_over(s: Store, c: Coord, info: BatchInfo) -> ! {
+  let id = info.id
+  let lock = c.lock
+  let get = c.get
+  let set = c.set
+  // Only once, even if two workers end the last jobs together.
+  if not lock("binx.batch:{id}:over", BATCH_KEPT)? {
+    return
+  }
+  let failed = number_of(get("binx.batch:{id}:failed")?)
+  set("binx.batch:{id}:finished", "1", BATCH_KEPT)?
+  if (failed == 0 or info.allow_failures) and info.then_job != "" {
+    push(s, decode(info.then_job)?)?
+  }
+  if info.finally_job != "" {
+    push(s, decode(info.finally_job)?)?
+  }
+}

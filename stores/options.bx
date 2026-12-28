@@ -1,0 +1,44 @@
+/*
+  What a job carries beyond the columns of a table: for the stores that
+  are databases.
+*/
+
+import json
+import jobs.jobs.{Job}
+
+// What a job carries beyond its columns, as JSON in `options`.
+type Options {
+  unique_for_ms: Int
+  unique_until_start: Bool
+  backoff_ms: List[Int]
+  retry_until_ms: Int
+  max_exceptions: Int
+  exceptions: Int
+  fail_on_timeout: Bool
+  meta: Map[String, String]
+}
+
+fn options_of(j: Job) -> String {
+  json.encode(Options(j.unique_for_ms, j.unique_until_start, j.backoff_ms, j.retry_until_ms,
+    j.max_exceptions, j.exceptions, j.fail_on_timeout, j.meta))
+}
+
+// `j` with the options read back from their JSON.
+fn with_options(j: Job, text: String) -> Job {
+  let o: Options? = json.decode(text)
+  match o {
+    none -> j
+    some(x) -> {
+      var out = j
+      out.unique_for_ms = x.unique_for_ms
+      out.unique_until_start = x.unique_until_start
+      out.backoff_ms = x.backoff_ms
+      out.retry_until_ms = x.retry_until_ms
+      out.max_exceptions = x.max_exceptions
+      out.exceptions = x.exceptions
+      out.fail_on_timeout = x.fail_on_timeout
+      out.meta = x.meta
+      out
+    }
+  }
+}

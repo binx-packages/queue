@@ -1,0 +1,61 @@
+/*
+  A started worker: waiting for it, and stopping it.
+*/
+
+import process
+import time
+import stores.stores.{Wake}
+
+// A started worker.
+type Running {
+  fetchers: List[Process]
+  helpers: List[Process]
+  quits: List[Channel[Int]]
+  wake: Wake?
+
+  // Waits until the worker has stopped.
+  fn wait(self) {
+    for p in self.fetchers {
+      p.wait()
+    }
+  }
+
+  // Stops now: jobs that were running are stopped too, and run again later
+  // by any worker (after their time limit and a minute).
+  fn stop(self) {
+    self.stop_helpers()
+    for p in self.fetchers {
+      p.stop_with("the worker stopped")
+    }
+  }
+
+  // Stops taking jobs, lets the running ones finish (up to `ms`), then
+  // stops: what a deploy wants (Laravel's `queue:restart`).
+  fn stop_gracefully(self, ms: Int) {
+    self.stop_helpers()
+    for q in self.quits {
+      q.send(ms)
+    }
+    // Each fetcher ends once its jobs are done or the time is up; one stuck
+    // on its store is stopped.
+    let until = time.now_ms() + ms + 1000
+    for p in self.fetchers {
+      let left = until - time.now_ms()
+      let _ = p.wait_within(if left > 0 { left } else { 0 })
+      p.stop_with("the worker stopped")
+    }
+  }
+
+  private fn stop_helpers(self) {
+    match self.wake {
+      some(wk) -> {
+        let stop = wk.stop
+        stop()
+      }
+      none -> {}
+    }
+    for p in self.helpers {
+      p.stop_with("the worker stopped")
+    }
+  }
+}

@@ -1,0 +1,146 @@
+/*
+  The dashboard's page, and text made safe inside it.
+*/
+
+import json
+import jobs.jobs.{listed}
+import jobs.managing.{counts, list, paused}
+import stores.stores.{State, Store, state_text}
+
+fn page(s: Store, prefix: String, state: State?, queue_name: String) -> String! {
+  let all = counts(s)?
+
+  // Queues and states, as rows.
+  var names: List[String] = []
+  for key in all.keys() {
+    let name = key.slice(0, key.find("/") ?? 0)
+    if not listed(names, name) {
+      names.push(name)
+    }
+  }
+  var rows = ""
+  for name in sorted_texts(names) {
+    let stopped = paused(s, name) catch _ { false }
+    let button = if stopped {
+      "<button onclick=\"act('/queues/{esc_url(name)}/resume')\">resume</button>"
+    } else {
+      "<button onclick=\"act('/queues/{esc_url(name)}/pause')\">pause</button>"
+    }
+    rows = rows + "<tr><td>{escape_html(name)}{if stopped { " (paused)" } else { "" }}</td>"
+    for st in State.all() {
+      let n = all["{name}/{st}"] ?? 0
+      rows = rows + "<td><a href=\"{escape_html(prefix)}/?state={st}&queue={esc_url(name)}\">{n}</a></td>"
+    }
+    rows = rows + "<td>{button} <button onclick=\"act('/queues/{esc_url(name)}/retry')\">retry dead</button></td></tr>"
+  }
+
+  // The jobs asked for.
+  var jobs = ""
+  for st in list(s, state, queue_name, 200)? {
+    jobs = jobs + "<tr><td>{st.id}</td><td>{escape_html(st.queue)}</td><td>{escape_html(st.kind)}</td>"
+    jobs = jobs + "<td>{st.attempt}/{st.max_attempts}</td><td>{st.state}</td>"
+    jobs = jobs + "<td><code>{escape_html(clip(st.payload))}</code></td>"
+    jobs = jobs + "<td>{escape_html(clip(st.last_error))}</td><td>{escape_html(st.progress)}</td>"
+    jobs = jobs + "<td><button onclick=\"act('/jobs/{st.id}/retry')\">retry</button> "
+    jobs = jobs + "<button onclick=\"act('/jobs/{st.id}/cancel')\">cancel</button> "
+    jobs = jobs + "<button onclick=\"act('/jobs/{st.id}/delete')\">delete</button></td></tr>"
+  }
+
+  let shown = state_text(state)
+  let title = if queue_name == "" { shown } else { "{shown} in {escape_html(queue_name)}" }
+  """
+  <!DOCTYPE html>
+  <html lang="en"><head><meta charset="utf-8"><title>Jobs</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+  body \{ font: 14px/1.5 system-ui, sans-serif; margin: 2rem; color: #222; }
+  table \{ border-collapse: collapse; margin: 1rem 0 2rem; }
+  td, th \{ padding: .3rem .7rem; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
+  code \{ font-size: 12px; }
+  button \{ font-size: 12px; }
+  </style></head><body>
+  <h1>Jobs</h1>
+  <table><tr><th>queue</th><th>ready</th><th>running</th><th>done</th><th>dead</th><th>cancelled</th><th></th></tr>
+  {rows}</table>
+  <h2>{title}</h2>
+  <table><tr><th>id</th><th>queue</th><th>kind</th><th>tries</th><th>state</th><th>payload</th><th>error</th><th>progress</th><th></th></tr>
+  {jobs}</table>
+  <script>
+  function act(path) \{
+    fetch({in_script(prefix)} + path, \{ method: "POST", headers: \{ "X-Binx-Queue": "1" } })
+      .then(function () \{ location.reload() })
+  }
+  </script>
+  </body></html>
+  """
+}
+
+// Text made safe inside HTML.
+@trusted(html)
+fn escape_html(text: String) -> String {
+  text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// A text for the page's script. `<` is written another way, so the text can't
+// end the script.
+@trusted(html)
+private fn in_script(text: String) -> String {
+  json.encode(text).replace("<", "\\u003c")
+}
+
+private fn clip(text: String) -> String {
+  if text.len() <= 200 {
+    return text
+  }
+  text.slice(0, 200) + "..."
+}
+
+// A queue name inside a link: only letters, digits and - _ . are kept as
+// they are.
+@trusted(html)
+private fn esc_url(text: String) -> String {
+  let b = text.to_bytes()
+  var out = ""
+  for i in 0..b.len() {
+    let c = b.byte(i)
+    let plain = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95 or c == 46
+    if plain {
+      out = out + ((Bytes.from_list([c]) ?? "".to_bytes()).to_string() ?? "")
+    } else {
+      out = out + "%" + hex_digit(c / 16) + hex_digit(c % 16)
+    }
+  }
+  out
+}
+
+private fn hex_digit(n: Int) -> String {
+  "0123456789ABCDEF".slice(n, n + 1)
+}
+
+private fn sorted_texts(xs: List[String]) -> List[String] {
+  var out = xs
+  for i in 1..out.len() {
+    let x = out[i]
+    var k = i - 1
+    while k >= 0 and text_before(x, out[k]) {
+      out[k + 1] = out[k]
+      k -= 1
+    }
+    out[k + 1] = x
+  }
+  out
+}
+
+// Whether `a` comes before `b`, byte by byte.
+private fn text_before(a: String, b: String) -> Bool {
+  let x = a.to_bytes()
+  let y = b.to_bytes()
+  var i = 0
+  while i < x.len() and i < y.len() {
+    if x.byte(i) != y.byte(i) {
+      return x.byte(i) < y.byte(i)
+    }
+    i += 1
+  }
+  x.len() < y.len()
+}

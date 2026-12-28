@@ -1,0 +1,302 @@
+/*
+  Checking a store that keeps a table of jobs.
+*/
+
+import crypto
+import time
+import checking.expecting.{check_wake, expect, expect_int, expect_true, found}
+import jobs.jobs.{job}
+import jobs.managing.{clear, counts, find, list, push, push_all}
+import stores.stores.{Coord, Finish, Store}
+
+/*
+  Checks that a store behaves as the queue expects: what every backend's
+  tests run, so all stores work the same. Uses queues of its own (named
+  from a random prefix), so it can run on a store that holds other jobs.
+
+    fn test_my_store() -> ! {
+      queue.check_store(my_backend.store(url)?)
+    }
+
+  A difference is a failure naming what was expected.
+*/
+fn check_store(s: Store) -> ! {
+  let p = "check-{crypto.random_bytes(4).hex()}"
+  check_push_and_find(s, "{p}-a")?
+  check_claim_order(s, "{p}-b")?
+  check_unique(s, "{p}-c")?
+  check_finish(s, "{p}-d")?
+  check_changes(s, "{p}-e")?
+  check_lists(s, "{p}-f")?
+  check_rescue_and_prune(s, "{p}-g")?
+  check_wake(s, "{p}-h")?
+  check_wall_clock(s, "{p}-i")?
+  match s.coord {
+    some(c) -> check_coord(c, p)?
+    none -> {}
+  }
+}
+
+private fn check_push_and_find(s: Store, q: String) -> ! {
+  var j = job("check", "héllo, Montréal").on_queue(q).with_priority(3).tries(4).with_timeout(5000)
+  j.meta["chain"] = "[]"
+  let id = push(s, j)?
+  expect_true("a pushed job's id is positive", id > 0)
+
+  let st = found(s, id)?
+  expect("its kind", st.kind, "check")
+  expect("its payload", st.payload, "héllo, Montréal")
+  expect("its queue", st.queue, q)
+  expect("its state", st.state.text(), "ready")
+  expect_int("its attempt", st.attempt, 0)
+  expect_int("its tries", st.max_attempts, 4)
+  expect("its meta", st.meta["chain"] ?? "(none)", "[]")
+
+  match find(s, 999_999_999_999)? {
+    some(_) -> return Failed("queue store check: a job that doesn't exist was found")
+    none -> {}
+  }
+
+  let ids = push_all(s, [job("check", "1").on_queue(q), job("check", "2").on_queue(q)])?
+  expect_int("push_all gives an id per job", ids.len(), 2)
+  expect_true("push_all's ids differ", ids[0] != ids[1])
+}
+
+private fn check_claim_order(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let later = push(s, job("check", "later").on_queue(q).delay(3_600_000))?
+  let low = push(s, job("check", "low").on_queue(q).with_priority(5))?
+  let first = push(s, job("check", "first").on_queue(q))?
+  let second = push(s, job("check", "second").on_queue(q))?
+
+  let got = claim(q, 2)?
+  expect_int("claim takes at most n", got.len(), 2)
+  expect_int("priority 0 first, oldest first", got[0].id, first)
+  expect_int("then the next", got[1].id, second)
+  expect_int("a claimed job's attempt is counted", got[0].attempt, 1)
+  expect("a claimed job runs", found(s, first)?.state.text(), "running")
+
+  let rest = claim(q, 10)?
+  expect_int("then the lower priority, not the later one", rest.len(), 1)
+  expect_int("the lower priority", rest[0].id, low)
+  expect_int("nothing left that's due", claim(q, 10)?.len(), 0)
+  expect("the later one waits", found(s, later)?.state.text(), "ready")
+  expect_int("another queue's jobs aren't taken", claim("{q}-other", 10)?.len(), 0)
+}
+
+private fn check_unique(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let a = push(s, job("check", "1").on_queue(q).unique_by("{q}-k"))?
+  let b = push(s, job("check", "2").on_queue(q).unique_by("{q}-k"))?
+  expect_int("a unique key pushed twice gives the waiting job", b, a)
+
+  // Until done and kept: still taken after it ran.
+  let got = claim(q, 10)?
+  finish(got[0], Finish(stores.Done, "", 0, true, 0, ""))?
+  expect_int("still taken once done", push(s, job("check", "3").on_queue(q).unique_by("{q}-k"))?, a)
+
+  // Until started: free once it runs.
+  let c = push(s, job("check", "4").on_queue(q).unique_until_started("{q}-u"))?
+  expect_int("taken while it waits", push(s, job("check", "5").on_queue(q).unique_until_started("{q}-u"))?, c)
+  let _ = claim(q, 10)?
+  let d = push(s, job("check", "6").on_queue(q).unique_until_started("{q}-u"))?
+  expect_true("free once it started", d != c)
+
+  // For a time: free after it.
+  // (A second: long enough for a slow store under load.)
+  let e = push(s, job("check", "7").on_queue(q).unique_for("{q}-t", 1_000))?
+  expect_int("taken within its time", push(s, job("check", "8").on_queue(q).unique_for("{q}-t", 1_000))?, e)
+  time.sleep(1_200)
+  expect_true("free after its time", push(s, job("check", "9").on_queue(q).unique_for("{q}-t", 1_000))? != e)
+
+  // A dead job's key is free.
+  let f = push(s, job("check", "10").on_queue("{q}-dead").unique_by("{q}-d"))?
+  let taken = claim("{q}-dead", 1)?
+  finish(taken[0], Finish(stores.Dead, "gone", 0, true, 1, ""))?
+  expect_true("free once dead", push(s, job("check", "11").on_queue("{q}-dead").unique_by("{q}-d"))? != f)
+}
+
+private fn check_finish(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let touch = s.touch
+  let id = push(s, job("check", "x").on_queue(q))?
+
+  var j = claim(q, 1)?[0]
+  touch(id, "half way")?
+  expect("progress is kept", found(s, id)?.progress, "half way")
+
+  // Tried again now: claimable, its attempt goes on.
+  j.meta["seen"] = "1"
+  finish(j, Finish(stores.Ready, "first failure", 0, true, 1, ""))?
+  let st = found(s, id)?
+  expect("tried again: ready", st.state.text(), "ready")
+  expect("its error", st.last_error, "first failure")
+  expect("meta given at the end is kept", st.meta["seen"] ?? "", "1")
+  j = claim(q, 1)?[0]
+  expect_int("the second attempt", j.attempt, 2)
+  expect_int("its errors are kept", j.exceptions, 1)
+
+  // Not counted: the attempt is given back.
+  finish(j, Finish(stores.Ready, "snoozed", 0, false, 1, ""))?
+  j = claim(q, 1)?[0]
+  expect_int("an attempt not counted is given back", j.attempt, 2)
+
+  // Later: not claimable yet.
+  finish(j, Finish(stores.Ready, "later", 3_600_000, true, 1, ""))?
+  expect_int("not before its time", claim(q, 1)?.len(), 0)
+
+  // Done, with a result; finishing again changes nothing.
+  let id2 = push(s, job("check", "y").on_queue("{q}-2"))?
+  let k = claim("{q}-2", 1)?[0]
+  finish(k, Finish(stores.Done, "", 0, true, 0, "42 rows"))?
+  finish(k, Finish(stores.Dead, "late", 0, true, 1, ""))?
+  let done = found(s, id2)?
+  expect("done", done.state.text(), "done")
+  expect("its result", done.result, "42 rows")
+}
+
+private fn check_changes(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let change = s.change
+  let a = push(s, job("check", "a").on_queue(q))?
+  expect_true("a waiting job is cancelled", change(a, stores.Cancel)?)
+  expect("cancelled", found(s, a)?.state.text(), "cancelled")
+  expect_true("a cancelled job can't be cancelled again", not change(a, stores.Cancel)?)
+  expect_true("a cancelled job is retried", change(a, stores.Retry)?)
+  let again = found(s, a)?
+  expect("retried: ready", again.state.text(), "ready")
+  expect_int("from its first try", again.attempt, 0)
+
+  let j = claim(q, 1)?[0]
+  expect_true("a running job isn't cancelled", not change(a, stores.Cancel)?)
+  expect_true("a running job isn't deleted", not change(a, stores.Delete)?)
+  expect_true("a running job isn't retried", not change(a, stores.Retry)?)
+  finish(j, Finish(stores.Dead, "gone", 0, true, 1, ""))?
+  expect_true("a dead job is retried", change(a, stores.Retry)?)
+  expect_true("a ready job is deleted", change(a, stores.Delete)?)
+  match find(s, a)? {
+    some(_) -> return Failed("queue store check: a deleted job was still found")
+    none -> {}
+  }
+  expect_true("a job that doesn't exist isn't changed", not change(a, stores.Retry)?)
+}
+
+private fn check_lists(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let a = push(s, job("check", "a").on_queue(q))?
+  let b = push(s, job("check", "b").on_queue(q))?
+  let c = push(s, job("check", "c").on_queue(q))?
+  let j = claim(q, 1)?[0]
+  finish(j, Finish(stores.Dead, "gone", 0, true, 1, ""))?
+
+  let ready = list(s, stores.Ready, q, 10)?
+  expect_int("two wait", ready.len(), 2)
+  expect_int("oldest first", ready[0].id, b)
+  expect_int("then", ready[1].id, c)
+  expect_int("at most n", list(s, none, q, 2)?.len(), 2)
+  expect_int("every state", list(s, none, q, 10)?.len(), 3)
+  expect_int("the dead one", list(s, stores.Dead, q, 10)?[0].id, a)
+
+  let all = counts(s)?
+  expect_int("counts: ready", all["{q}/ready"] ?? 0, 2)
+  expect_int("counts: dead", all["{q}/dead"] ?? 0, 1)
+
+  expect_int("clear the dead", clear(s, q, stores.Dead)?, 1)
+  expect_int("clear the rest", clear(s, q, none)?, 2)
+  expect_int("nothing left", list(s, none, q, 10)?.len(), 0)
+}
+
+private fn check_rescue_and_prune(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let rescue = s.rescue
+  let prune = s.prune
+  let a = push(s, job("check", "a").on_queue(q).with_timeout(1))?
+  let b = push(s, job("check", "b").on_queue(q).with_timeout(1).tries(1))?
+  let _ = claim(q, 2)?
+  time.sleep(30)
+  expect_true("both are rescued", rescue(0)? >= 2)
+  let ra = found(s, a)?
+  expect("one with tries left is ready", ra.state.text(), "ready")
+  expect("its error says why", ra.last_error, "its worker stopped while running it")
+  expect("one out of tries is dead", found(s, b)?.state.text(), "dead")
+
+  let j = claim(q, 1)?[0]
+  finish(j, Finish(stores.Done, "", 0, true, 0, ""))?
+  time.sleep(30)
+  expect_true("old done jobs go", prune(10)? >= 1)
+  match find(s, a)? {
+    some(_) -> return Failed("queue store check: a pruned job was still found")
+    none -> {}
+  }
+  expect("a dead job stays", found(s, b)?.state.text(), "dead")
+}
+
+/*
+  Times are the wall clock's (Unix ms), as `at()` gives them: a job due a
+  minute ago runs now, one due in a minute doesn't yet, and its run_at is
+  within a few seconds of the moment asked. A store measuring with
+  another clock (time.now_ms(), which starts at boot) fails here.
+*/
+private fn check_wall_clock(s: Store, q: String) -> ! {
+  let past = time.now().add_seconds(-60)
+  let due = push(s, job("check", "due").on_queue(q).at(past))?
+  let later = push(s, job("check", "later").on_queue(q).at(time.now().add_seconds(60)))?
+  let at = found(s, due)?.run_at_ms
+  expect_true("a job's run_at is the wall clock's ({at} for {past.unix_ms()})", at >= past.unix_ms() - 2_000 and at <= past.unix_ms() + 2_000)
+  let claim = s.claim
+  let got = claim(q, 5)?
+  expect_int("jobs due by the wall clock", got.len(), 1)
+  expect_int("the job due a minute ago", got[0].id, due)
+  expect("the job due in a minute", found(s, later)?.state.text(), "ready")
+}
+
+private fn check_coord(c: Coord, p: String) -> ! {
+  let lock = c.lock
+  let unlock = c.unlock
+  let add = c.add
+  let get = c.get
+  let set = c.set
+  let forget = c.forget
+  let append = c.append
+  let shift = c.shift
+  let take = c.take
+
+  expect_true("a free lock is taken", lock("{p}:l", 60_000)?)
+  expect_true("a taken lock isn't", not lock("{p}:l", 60_000)?)
+  unlock("{p}:l")?
+  expect_true("an unlocked lock is taken again", lock("{p}:l", 60_000)?)
+  expect_true("a short lock", lock("{p}:s", 30)?)
+  time.sleep(80)
+  expect_true("an expired lock is taken again", lock("{p}:s", 60_000)?)
+
+  expect_int("a counter starts at 0", add("{p}:n", 2, 0)?, 2)
+  expect_int("and adds", add("{p}:n", -5, 0)?, -3)
+  expect("a counter reads as text", get("{p}:n")? ?? "(none)", "-3")
+  expect_int("a short counter", add("{p}:e", 1, 30)?, 1)
+  time.sleep(80)
+  expect_int("an expired counter starts again", add("{p}:e", 1, 30)?, 1)
+
+  set("{p}:v", "Québec", 0)?
+  expect("a value", get("{p}:v")? ?? "(none)", "Québec")
+  forget("{p}:v")?
+  expect("a forgotten value", get("{p}:v")? ?? "(none)", "(none)")
+  set("{p}:t", "x", 30)?
+  time.sleep(80)
+  expect("an expired value", get("{p}:t")? ?? "(none)", "(none)")
+
+  expect_int("a list grows", append("{p}:q", "a", 0)?, 1)
+  expect_int("in order", append("{p}:q", "b", 0)?, 2)
+  let _ = append("{p}:q", "c", 0)?
+  expect("the first is shifted", shift("{p}:q")? ?? "(none)", "a")
+  expect("taken: the rest", take("{p}:q")?.join(","), "b,c")
+  expect("taken lists are gone", shift("{p}:q")? ?? "(none)", "(none)")
+  expect_int("an empty take", take("{p}:q")?.len(), 0)
+  expect("a missing value", get("{p}:missing")? ?? "(none)", "(none)")
+  set("{p}:plain", "x", 0)?
+  expect("a value isn't a list", shift("{p}:plain")? ?? "(none)", "(none)")
+}

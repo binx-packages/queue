@@ -1,0 +1,56 @@
+/*
+  What a handler can say while it runs its job: not now, never again,
+  what it made, how far it has come.
+*/
+
+import process
+import jobs.jobs.{Job}
+
+/*
+  A handler returns `!`: ok when the job is done, a failure when it isn't.
+  A failure is tried again later (or set aside as dead after its last
+  try); `Invalid` cancels the job, since no later try can fix its input.
+  These say something else:
+
+    return queue.release(30_000)    // try again in 30 s (counts as a try)
+    return queue.snooze(60_000)     // not now: in a minute (doesn't count)
+    return queue.fail_now("...")    // dead now, without trying again
+    return queue.cancel_now("...")  // cancelled: no error, nothing to retry
+*/
+fn release(ms: Int) -> ! {
+  Failed("released for {ms} ms", {"binx.queue": "release", "ms": "{ms}"})
+}
+
+fn snooze(ms: Int) -> ! {
+  Failed("snoozed for {ms} ms", {"binx.queue": "snooze", "ms": "{ms}"})
+}
+
+fn fail_now(message: String) -> ! {
+  Failed(message, {"binx.queue": "dead"})
+}
+
+fn cancel_now(reason: String) -> ! {
+  Failed(reason, {"binx.queue": "cancel"})
+}
+
+// Leaves what the job produced (a file's address, a total), kept with it
+// and shown by `find`.
+fn result(text: String) {
+  process.put("binx.queue.result", text)
+}
+
+// Records how far the job has come ("40%", "row 1200 of 3000"), while it
+// runs: `find` and the dashboard show it.
+fn progress(j: Job, text: String) {
+  let w = process.get("binx.queue.worker") ?? ""
+  if w == "" {
+    return
+  }
+  let ch: Channel[Progress] = channel_named("binx.queue.progress.{w}")
+  ch.send(Progress(j.id, text))
+}
+
+type Progress {
+  id: Int
+  text: String
+}

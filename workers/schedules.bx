@@ -1,0 +1,106 @@
+/*
+  Schedules: jobs a worker pushes at set times, and rules for those who
+  don't read cron.
+*/
+
+import cron
+import time
+import jobs.jobs.{Job}
+import jobs.managing.{push}
+import stores.stores.{Store}
+import workers.workers.{Worker}
+
+// A job pushed by the worker on a schedule.
+type Scheduled {
+  rule: cron.Rule
+  job: Job
+}
+
+// One schedule: at each of its times, pushes its job once, whatever the
+// number of workers.
+fn schedule(w: Worker, s: Scheduled) {
+  // The minute the worker starts in still counts; what came before doesn't.
+  let start = time.now()
+  var last = time.from_unix(start.unix() - start.unix() % 60 - 1)
+  while true {
+    let now = time.now().in_zone(w.zone)
+    last = tick(w.store, s, now, last)
+
+    // Until the next one, looking at the clock at least once a minute: it can
+    // be set, and a computer can sleep. A push that failed is tried again.
+    match s.rule.next(last.in_zone(w.zone)) {
+      some(next) -> {
+        let wait = next.unix_ms() - time.now().unix_ms()
+        time.sleep(wait <= 0 ? PUSH_AGAIN_MS : (wait < 60_000 ? wait : 60_000))
+      }
+      none -> return
+    }
+  }
+}
+
+// How long after a push that failed (the store is away) a schedule tries again.
+let PUSH_AGAIN_MS = 5000
+
+// Pushes the job if one of its times came after `last`, up to `now`: once,
+// also when several did (the computer slept). The time is in the job's unique
+// key, so other workers pushing the same one add nothing (Laravel's
+// onOneServer). Gives the last time done.
+fn tick(s: Store, sc: Scheduled, now: time.Time, last: time.Time) -> time.Time {
+  let due = sc.rule.previous(now.add(time.nanoseconds(1))) ?? last
+  if due.unix() <= last.unix() {
+    return last
+  }
+  let j = sc.job.unique_for("binx.cron:{sc.job.kind}:{sc.job.queue}:{due.unix()}", 86_400_000)
+  push(s, j) catch e {
+    print("queue: couldn't push the scheduled `{sc.job.kind}` yet: {e.message}")
+    return last
+  }
+  due
+}
+
+// ================================================================ rules for those who don't read cron
+
+// Rules for `every`, for those who don't read cron:
+//
+//   queue.every_minutes(5)        "*/5 * * * *"
+//   queue.hourly_at(15)           "15 * * * *"
+//   queue.daily_at("02:30")       "30 2 * * *"
+//   queue.weekdays_at("09:00")    "0 9 * * 1-5"
+//   queue.weekly_on(1, "08:00")   "0 8 * * 1"    (0 Sunday ... 6 Saturday)
+//   queue.monthly_on(1, "00:00")  "0 0 1 * *"
+fn every_minutes(n: Int) -> String {
+  "*/{n} * * * *"
+}
+
+fn hourly_at(minute: Int) -> String {
+  "{minute} * * * *"
+}
+
+fn daily_at(hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} * * *"
+}
+
+fn weekdays_at(hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} * * 1-5"
+}
+
+fn weekly_on(weekday: Int, hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} * * {weekday}"
+}
+
+fn monthly_on(day: Int, hh_mm: String) -> String {
+  let t = clock(hh_mm)
+  "{t[1]} {t[0]} {day} * *"
+}
+
+// "02:30" as [2, 30]; a wrong time gives [-1, -1], which `every` refuses.
+private fn clock(hh_mm: String) -> List[Int] {
+  let parts = hh_mm.split(":")
+  if parts.len() != 2 {
+    return [-1, -1]
+  }
+  [parts[0].to_int() ?? -1, parts[1].to_int() ?? -1]
+}

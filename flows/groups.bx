@@ -1,0 +1,48 @@
+/*
+  Groups: jobs collected for a while, and run as one.
+*/
+
+import json
+import flows.batches.{BATCH_KEPT}
+import jobs.jobs.{Job, job}
+import stores.stores.{Store, need_coord}
+
+// A grouped job: added to its group's list; the first one pushes the job
+// that runs them all, `wait_ms` later, and the `max`th runs them now.
+fn gather(s: Store, j: Job) -> Int! {
+  let c = need_coord(s, "a grouped job")?
+  let key = j.meta["group"] ?? ""
+  let wait = (j.meta["group_wait"] ?? "0").to_int() ?? 0
+  let max = (j.meta["group_max"] ?? "0").to_int() ?? 0
+  let append = c.append
+  let n = append("binx.group:{key}", j.payload, BATCH_KEPT)?
+
+  var flush = job(j.kind, key).on_queue(j.queue).with_priority(j.priority).tries(j.max_attempts)
+    .with_timeout(j.timeout_ms)
+  flush.meta["group_of"] = key
+  if n >= max and max > 0 {
+    // Full: runs now. A flush already waiting finds the list empty.
+    let push = s.push
+    let ids = push([flush])?
+    return ids[0]
+  }
+  if n == 1 {
+    let push = s.push
+    let ids = push([flush.delay(wait)])?
+    return ids[0]
+  }
+  0
+}
+
+// The payloads a group's job runs on, as a JSON list; none when another
+// job of the group took them first.
+fn group_payload(s: Store, j: Job) -> String?! {
+  let key = j.meta["group_of"] ?? ""
+  let c = need_coord(s, "a grouped job")?
+  let take = c.take
+  let items = take("binx.group:{key}")?
+  if items.len() == 0 {
+    return none
+  }
+  json.encode(items)
+}

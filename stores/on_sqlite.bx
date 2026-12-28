@@ -1,0 +1,498 @@
+/*
+  The SQLite store: its tables, and its statements.
+*/
+
+import crypto
+import json
+import sqlite
+import time
+import jobs.jobs.{Job, first_run}
+import stores.options.{options_of, with_options}
+import stores.stores.{Change, Coord, Finish, State, Store, Stored, Wake, state_from, state_text}
+import stores.waking.{HubAsk, wake_hub}
+
+/*
+  Jobs in a SQLite file: one program, or several on the same computer,
+  without a server. Every operation is one statement, which SQLite runs
+  whole under its write lock, so two workers never take the same job (the
+  file is opened in WAL mode, with a busy timeout, by `sqlite.open`).
+  Workers of this program are woken as soon as a job is pushed; workers in
+  other programs look on their timer (`poll_every`).
+
+    let s = queue.on_sqlite("storage/jobs.db")?
+*/
+fn on_sqlite(path: String) -> Store! {
+  let db = sqlite.pool(path, 4)?
+  sqlite_install(db) catch e {
+    db.close()
+    return e
+  }
+  var s = sqlite_store(db)
+  let close = s.close
+  s.close = fn() {
+    close()
+    db.close()
+  }
+  s
+}
+
+// The store on a connection you hold (a pool, or a transaction to push in
+// together with your own rows).
+fn sqlite(db: sqlite.Conn) -> Store {
+  sqlite_store(db)
+}
+
+// ================================================================ the tables
+
+/*
+  The tables' version, kept in binx_queue_meta. Change it whenever
+  sqlite_schema() changes, so files made earlier get the new parts.
+*/
+let SQLITE_VERSION = "binx-queue sqlite schema 1"
+
+/*
+  The tables and their indexes in a SQLite file: `on_sqlite` makes them.
+  Safe to run again, and cheap when they're already this version.
+*/
+fn sqlite_install(db: sqlite.Conn) -> ! {
+  let has = db.query("select name from sqlite_master where type = 'table' and name = 'binx_queue_meta'", [])?
+  if has.len() > 0 {
+    let rows = db.query("select value from binx_queue_meta where key = 'schema'", [])?
+    if rows.len() > 0 and (rows[0].string("value") ?? "") == SQLITE_VERSION {
+      return
+    }
+  }
+  // Two programs at once: the write lock makes the second wait, then find
+  // everything made.
+  db.transaction_with("immediate", fn(c: sqlite.Conn) -> ! {
+    let _ = c.run(sqlite_schema())?
+    let _ = c.exec("insert into binx_queue_meta (key, value) values ('schema', ?1) on conflict (key) do update set value = excluded.value", [SQLITE_VERSION])?
+  })
+}
+
+// The SQL that makes the tables in SQLite. Times are Unix milliseconds.
+fn sqlite_schema() -> String {
+  """
+  create table if not exists binx_jobs (
+    id            integer primary key autoincrement,
+    queue         text not null default 'default',
+    kind          text not null,
+    payload       text not null default '',
+    state         text not null default 'ready'
+                  check (state in ('ready', 'running', 'done', 'dead', 'cancelled')),
+    priority      integer not null default 0,
+    attempt       integer not null default 0,
+    max_attempts  integer not null default 20,
+    timeout_ms    integer not null default 900000,
+    run_at        integer not null,
+    unique_key    text,
+    last_error    text,
+    trace         text not null default '',
+    options       text not null default '',
+    result        text not null default '',
+    progress      text not null default '',
+    unique_hold   text,
+    hold_until    integer,
+    inserted_at   integer not null,
+    started_at    integer,
+    finished_at   integer
+  );
+
+  create index if not exists binx_jobs_ready
+    on binx_jobs (queue, priority, run_at, id) where state = 'ready';
+
+  create unique index if not exists binx_jobs_held
+    on binx_jobs (unique_hold) where unique_hold is not null;
+
+  create index if not exists binx_jobs_running
+    on binx_jobs (started_at) where state = 'running';
+
+  create table if not exists binx_queue_kv (
+    key         text primary key,
+    value       text not null default '',
+    items       text not null default '[]',
+    shifted     text,
+    expires_at  integer
+  );
+
+  create table if not exists binx_queue_meta (
+    key    text primary key,
+    value  text not null
+  );
+  """
+}
+
+// ================================================================ rows as jobs, and values
+
+let SQ_COLUMNS = "id, queue, kind, payload, state, priority, attempt, max_attempts, timeout_ms, unique_key, trace, options, coalesce(last_error, '') as last_error, result, progress, run_at as run_at_ms"
+
+private fn sq_job(r: sqlite.Row) -> Job {
+  let j = Job(r.int("id") ?? 0, r.string("kind") ?? "", r.string("payload") ?? "",
+    r.string("queue") ?? "", r.int("priority") ?? 0, r.int("attempt") ?? 0,
+    r.int("max_attempts") ?? 1, r.int("timeout_ms") ?? 900_000, 0, 0,
+    r.string("unique_key"), r.string("trace") ?? "", 0, false, [], 0, 0, 0, false, {})
+  with_options(j, r.string("options") ?? "")
+}
+
+private fn sq_stored(r: sqlite.Row) -> Stored! {
+  let j = sq_job(r)
+  Stored(j.id, j.queue, j.kind, j.payload, state_from(r.string("state") ?? "")?, j.attempt, j.max_attempts,
+    r.string("last_error") ?? "", r.string("result") ?? "", r.string("progress") ?? "",
+    r.int("run_at_ms") ?? 0, j.meta)
+}
+
+private fn int_value(n: Int) -> sqlite.Value {
+  sqlite.integer(n)
+}
+
+private fn text_value(s: String) -> sqlite.Value {
+  sqlite.text(s)
+}
+
+private fn maybe_text(s: String?) -> sqlite.Value {
+  match s {
+    some(x) -> sqlite.text(x)
+    none -> sqlite.null_value()
+  }
+}
+
+// A time to live in ms from now, or NULL for always.
+private fn sq_expiry(now: Int, ms: Int) -> sqlite.Value {
+  if ms > 0 { sqlite.integer(now + ms) } else { sqlite.null_value() }
+}
+
+// ================================================================ the store
+
+private fn sqlite_store(db: sqlite.Conn) -> Store {
+  let hub: Channel[HubAsk] = channel()
+  spawn wake_hub(hub)
+
+  let c = Coord(
+    fn(key: String, ms: Int) -> Bool! {
+      let now = time.now().unix_ms()
+      let rows = db.query_with(
+        """
+        insert into binx_queue_kv (key, value, expires_at) values (?1, 'locked', ?2)
+        on conflict (key) do update set value = 'locked', items = '[]', expires_at = excluded.expires_at
+          where binx_queue_kv.expires_at is not null and binx_queue_kv.expires_at <= ?3
+        returning key
+        """,
+        [text_value(key), sq_expiry(now, ms), int_value(now)],
+      )?
+      rows.len() == 1
+    },
+    fn(key: String) -> ! {
+      let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
+    },
+    fn(key: String, by: Int, ms: Int) -> Int! {
+      let now = time.now().unix_ms()
+      let row = db.one_with(
+        """
+        insert into binx_queue_kv as kv (key, value, expires_at) values (?1, ?2, ?3)
+        on conflict (key) do update set
+          value = (case when kv.expires_at is not null and kv.expires_at <= ?4 then 0
+                        else coalesce(cast(nullif(kv.value, '') as integer), 0) end + ?2),
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= ?4
+                            then excluded.expires_at else kv.expires_at end
+        returning cast(value as integer) as value
+        """,
+        [text_value(key), int_value(by), sq_expiry(now, ms), int_value(now)],
+      )?
+      row.int("value") ?? 0
+    },
+    fn(key: String) -> String?! {
+      let rows = db.query_with(
+        "select value from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2)",
+        [text_value(key), int_value(time.now().unix_ms())],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("value")
+    },
+    fn(key: String, value: String, ms: Int) -> ! {
+      let now = time.now().unix_ms()
+      let _ = db.exec_with(
+        """
+        insert into binx_queue_kv (key, value, expires_at) values (?1, ?2, ?3)
+        on conflict (key) do update set value = excluded.value, items = '[]', expires_at = excluded.expires_at
+        """,
+        [text_value(key), text_value(value), sq_expiry(now, ms)],
+      )?
+    },
+    fn(key: String) -> ! {
+      let _ = db.exec("delete from binx_queue_kv where key = ?1", [key])?
+    },
+    fn(key: String, value: String, ms: Int) -> Int! {
+      let now = time.now().unix_ms()
+      let row = db.one_with(
+        """
+        insert into binx_queue_kv as kv (key, items, expires_at) values (?1, json_array(?2), ?3)
+        on conflict (key) do update set
+          items = case when kv.expires_at is not null and kv.expires_at <= ?4
+                       then json_array(?2) else json_insert(kv.items, '$[#]', ?2) end,
+          expires_at = case when kv.expires_at is not null and kv.expires_at <= ?4
+                            then excluded.expires_at else kv.expires_at end
+        returning json_array_length(items) as n
+        """,
+        [text_value(key), text_value(value), sq_expiry(now, ms), int_value(now)],
+      )?
+      row.int("n") ?? 0
+    },
+    fn(key: String) -> String?! {
+      // SET sees the row as it was: the first item kept aside, then removed.
+      let rows = db.query_with(
+        """
+        update binx_queue_kv set shifted = json_extract(items, '$[0]'), items = json_remove(items, '$[0]')
+        where key = ?1 and (expires_at is null or expires_at > ?2) and json_array_length(items) > 0
+        returning shifted
+        """,
+        [text_value(key), int_value(time.now().unix_ms())],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("shifted")
+    },
+    fn(key: String) -> List[String]! {
+      let rows = db.query_with(
+        "delete from binx_queue_kv where key = ?1 and (expires_at is null or expires_at > ?2) returning items",
+        [text_value(key), int_value(time.now().unix_ms())],
+      )?
+      if rows.len() == 0 {
+        return []
+      }
+      let items: List[String]? = json.decode(rows[0].string("items") ?? "[]")
+      items ?? []
+    },
+  )
+
+  Store(
+    "sqlite",
+    fn(jobs: List[Job]) -> List[Int]! { sq_push(db, hub, jobs) },
+    fn(name: String, n: Int) -> List[Job]! { sq_claim(db, name, n) },
+    fn(j: Job, f: Finish) -> ! { sq_finish(db, j, f) },
+    fn(id: Int, progress: String) -> ! {
+      let _ = db.exec_with("update binx_jobs set progress = ?2 where id = ?1", [int_value(id), text_value(progress)])?
+    },
+    fn(id: Int) -> Stored?! {
+      let rows = db.query_with("select {SQ_COLUMNS} from binx_jobs where id = ?1", [int_value(id)])?
+      if rows.len() == 0 {
+        return none
+      }
+      sq_stored(rows[0])?
+    },
+    fn(state: State?, name: String, n: Int) -> List[Stored]! {
+      let rows = db.query_with(
+        """
+        select {SQ_COLUMNS} from binx_jobs
+        where (?1 = '' or state = ?1) and (?2 = '' or queue = ?2)
+        order by id limit ?3
+        """,
+        [text_value(state_text(state)), text_value(name), int_value(n)],
+      )?
+      var out: List[Stored] = []
+      for r in rows {
+        out.push(sq_stored(r)?)
+      }
+      out
+    },
+    fn(id: Int, what: Change) -> Bool! { sq_change(db, hub, id, what) },
+    fn(name: String, state: State?) -> Int! {
+      db.exec(
+        """
+        delete from binx_jobs
+        where (?1 = '' or queue = ?1)
+          and (case when ?2 = '' then state <> 'running' else state = ?2 end)
+        """,
+        [name, state_text(state)],
+      )
+    },
+    fn() -> Map[String, Int]! {
+      let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+      var out: Map[String, Int] = {}
+      for r in rows {
+        out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+      }
+      out
+    },
+    fn(grace: Int) -> Int! {
+      let now = time.now().unix_ms()
+      db.exec_with(
+        """
+        update binx_jobs set
+          state = case when attempt >= max_attempts then 'dead' else 'ready' end,
+          finished_at = case when attempt >= max_attempts then ?1 end,
+          unique_hold = case when attempt >= max_attempts then null else unique_hold end,
+          run_at = ?1,
+          last_error = 'its worker stopped while running it'
+        where state = 'running' and started_at < ?1 - (timeout_ms + ?2)
+        """,
+        [int_value(now), int_value(grace)],
+      )
+    },
+    fn(ms: Int) -> Int! {
+      db.exec_with(
+        "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < ?1",
+        [int_value(time.now().unix_ms() - ms)],
+      )
+    },
+    fn(names: List[String]) -> Wake?! {
+      let ch: Channel[String] = channel()
+      let id = crypto.random_bytes(6).hex()
+      hub.send(waking.Watch(id, names, ch))
+      Wake(ch, fn() { hub.send(waking.Unwatch(id)) })
+    },
+    c,
+    fn() { hub.send(waking.Stop) },
+  )
+}
+
+// ================================================================ its statements
+
+private fn sq_push(db: sqlite.Conn, hub: Channel[HubAsk], jobs: List[Job]) -> List[Int]! {
+  var ids: List[Int] = []
+  for j in jobs {
+    let now = time.now().unix_ms()
+    let key = j.unique_key ?? ""
+    if key != "" {
+      // A hold for a time that's over lets the key go.
+      let _ = db.exec_with(
+        "update binx_jobs set unique_hold = null where unique_hold = ?1 and hold_until is not null and hold_until <= ?2",
+        [text_value(key), int_value(now)],
+      )?
+    }
+    let rows = db.query_with(
+      """
+      insert into binx_jobs
+        (queue, kind, payload, priority, max_attempts, timeout_ms, run_at, unique_key, trace,
+         options, unique_hold, hold_until, inserted_at)
+      values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?8, ?11, ?12)
+      on conflict do nothing
+      returning id
+      """,
+      [text_value(j.queue), text_value(j.kind), text_value(j.payload), int_value(j.priority),
+        int_value(j.max_attempts), int_value(j.timeout_ms), int_value(first_run(j, now)),
+        maybe_text(j.unique_key), text_value(j.trace), text_value(options_of(j)),
+        sq_expiry(now, j.unique_for_ms), int_value(now)],
+    )?
+
+    if rows.len() == 0 {
+      // The key is held: the job that holds it.
+      let same = db.query("select id from binx_jobs where unique_hold = ?1", [key])?
+      ids.push(if same.len() > 0 { same[0].int("id") ?? 0 } else { 0 })
+      continue
+    }
+    hub.send(waking.Tell(j.queue))
+    ids.push(rows[0].int("id") ?? 0)
+  }
+  ids
+}
+
+private fn sq_claim(db: sqlite.Conn, name: String, n: Int) -> List[Job]! {
+  let now = time.now().unix_ms()
+  let rows = db.query_with(
+    """
+    update binx_jobs
+    set state = 'running', attempt = attempt + 1, started_at = ?1,
+      unique_hold = case when options like '%"unique_until_start":true%' then null else unique_hold end
+    where id in (
+      select id from binx_jobs
+      where queue = ?2 and state = 'ready' and run_at <= ?1
+      order by priority, run_at, id
+      limit ?3
+    )
+    returning {SQ_COLUMNS}
+    """,
+    [int_value(now), text_value(name), int_value(n)],
+  )?
+
+  // RETURNING gives the rows in no set order: in the order taken again.
+  var left: List[sqlite.Row] = rows
+  var jobs: List[Job] = []
+  while left.len() > 0 {
+    var best = 0
+    for i in 1..left.len() {
+      if sq_before(left[i], left[best]) {
+        best = i
+      }
+    }
+    jobs.push(sq_job(left[best]))
+    var rest: List[sqlite.Row] = []
+    for i in 0..left.len() {
+      if i != best {
+        rest.push(left[i])
+      }
+    }
+    left = rest
+  }
+  jobs
+}
+
+// Whether `a` runs before `b`: priority, then time, then id.
+private fn sq_before(a: sqlite.Row, b: sqlite.Row) -> Bool {
+  let pa = a.int("priority") ?? 0
+  let pb = b.int("priority") ?? 0
+  if pa != pb {
+    return pa < pb
+  }
+  let ta = a.int("run_at_ms") ?? 0
+  let tb = b.int("run_at_ms") ?? 0
+  if ta != tb {
+    return ta < tb
+  }
+  (a.int("id") ?? 0) < (b.int("id") ?? 0)
+}
+
+private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
+  let back = if f.counted { 0 } else { 1 }
+  var done = j
+  done.exceptions = f.errors
+  let now = time.now().unix_ms()
+  let _ = db.exec_with(
+    """
+    update binx_jobs set
+      state = ?2,
+      last_error = nullif(?3, ''),
+      result = ?4,
+      options = ?5,
+      attempt = attempt - ?6,
+      run_at = case when ?2 = 'ready' then ?7 + ?8 else run_at end,
+      finished_at = case when ?2 = 'ready' then null else ?7 end,
+      unique_hold = case when ?2 in ('dead', 'cancelled') then null else unique_hold end
+    where id = ?1 and state = 'running'
+    """,
+    [int_value(j.id), text_value(f.state.text()), text_value(f.error), text_value(f.result),
+      text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms)],
+  )?
+}
+
+private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: Change) -> Bool! {
+  let now = time.now().unix_ms()
+  if what == stores.Retry {
+    let rows = db.query_with(
+      """
+      update binx_jobs set state = 'ready', attempt = 0, run_at = ?2, finished_at = null,
+        unique_hold = case when unique_key is not null and not exists (
+          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key
+        ) then unique_key end
+      where id = ?1 and state in ('dead', 'cancelled')
+      returning queue
+      """,
+      [int_value(id), int_value(now)],
+    )?
+    if rows.len() == 0 {
+      return false
+    }
+    hub.send(waking.Tell(rows[0].string("queue") ?? "default"))
+    return true
+  }
+  if what == stores.Cancel {
+    let n = db.exec_with(
+      "update binx_jobs set state = 'cancelled', finished_at = ?2, unique_hold = null where id = ?1 and state = 'ready'",
+      [int_value(id), int_value(now)],
+    )?
+    return n > 0
+  }
+  db.exec_with("delete from binx_jobs where id = ?1 and state <> 'running'", [int_value(id)])? > 0
+}

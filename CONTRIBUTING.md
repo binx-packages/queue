@@ -6,6 +6,10 @@ Thanks for helping! queue is BinX's package for background jobs that survive res
 
 Questions and open-ended ideas go to the [discussions board](https://github.com/orgs/binx-lang/discussions), shared by every BinX repository. For a bug or a concrete change, use the issue forms: they ask for what's needed to act on it (the smallest example, `binx --version`, your system). Search the issues first; it may already be there. A security problem goes to GitHub's private [Report a vulnerability](https://github.com/binx-packages/queue/security/advisories/new) form, never a public issue.
 
+## Where things are
+
+`queue.bx` is only the door: the `export` lines of what people use, and what each folder holds. The code is in the folders. A store has its own file in `stores/` (what every store gives is in `stores/stores.bx`), and passes the checks in `checking/`. What a job can be told goes in `jobs/jobs.bx`, what a worker can be told in `workers/workers.bx`; how one attempt runs and ends is in `workers/attempts.bx` and `workers/outcomes.bx`. What people should call gets its name in the door.
+
 ## Pull requests
 
 Every change comes with a test, and `./test.sh` passes (it starts PostgreSQL 17 in Docker and runs the tests against it). Format with `binx fmt`, and say what changed in the README.

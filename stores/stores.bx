@@ -1,0 +1,178 @@
+/*
+  A store: the functions a backend gives, and what they take and answer.
+  Each store has its own file beside this one.
+*/
+
+import jobs.jobs.{Job}
+import stores.encryption
+
+/*
+  Where jobs are kept. A store is a value made of functions, so a backend
+  package only has to give these:
+
+    push      adds jobs, giving their ids (a unique key already taken
+              gives the existing job's id, or 0 if the store can't tell)
+    claim     takes up to n ready jobs of a queue that are due, marks
+              them running and counts the attempt
+    finish    records how an attempt ended (only for a running job)
+    touch     records a running job's progress
+    find      one job, in any state
+    list      jobs in a state (none for all), of a queue ("" for all),
+              oldest first, at most n
+    change    retries, cancels or deletes a job (see Change): whether it
+              applied
+    clear     removes the jobs of a queue ("" for all) in a state (none
+              for every state but InProgress), giving how many
+    counts    how many jobs per queue and state ("emails/ready" -> 3)
+    rescue    running jobs whose worker stopped answering (past their time
+              limit and `grace` ms more): back to ready, or dead after
+              their last try
+    prune     done and cancelled jobs older than ms
+    wake      a channel that gets a queue's name when a job is pushed to
+              one of these queues, or none: workers then look on a timer
+    coord     locks and counters (see Coord), if the store can keep them
+    close     lets go of the store's connections
+
+  Each backend's tests run the same checks (`queue.check_store(s)`), so
+  every store behaves the same.
+*/
+type Store {
+  name: String
+  push: fn(List[Job]) -> List[Int]!
+  claim: fn(String, Int) -> List[Job]!
+  finish: fn(Job, Finish) -> !
+  touch: fn(Int, String) -> !
+  find: fn(Int) -> Stored?!
+  list: fn(State?, String, Int) -> List[Stored]!
+  change: fn(Int, Change) -> Bool!
+  clear: fn(String, State?) -> Int!
+  counts: fn() -> Map[String, Int]!
+  rescue: fn(Int) -> Int!
+  prune: fn(Int) -> Int!
+  wake: fn(List[String]) -> Wake?!
+  coord: Coord?
+  close: fn()
+
+  // The same store, keeping locks and counters in `c` (a Redis, a
+  // database), for the features that need them on a store that can't.
+  fn with_coord(self, c: Coord) -> Store {
+    var s = self
+    s.coord = c
+    s
+  }
+}
+
+// Names of queues that got a job, from a store that can tell; `stop`
+// ends the watching (the worker calls it when it stops).
+type Wake {
+  ch: Channel[String]
+  stop: fn()
+}
+
+/*
+  How an attempt ended, for the store to record:
+
+    state        Done, Ready (tried again later), Dead or Cancelled
+    error        the failure's message ("" when done)
+    retry_in_ms  when Ready: how long to wait
+    counted      false when the attempt shouldn't count (snoozed, held by
+                 a limit or a sequence): the store takes it back
+    errors       the job's real errors so far (for max_errors)
+    result       what the handler left with queue.result(...)
+*/
+type Finish {
+  state: State
+  error: String
+  retry_in_ms: Int
+  counted: Bool
+  errors: Int
+  result: String
+}
+
+// Where a job is.
+enum State {
+  // It waits for its turn, or for its next try.
+  Ready = "ready"
+  // A worker is running it.
+  InProgress = "running"
+  Done = "done"
+  // It failed every try.
+  Dead = "dead"
+  Cancelled = "cancelled"
+}
+
+// What can be done to a job (`queue.retry`, `cancel` and `delete` ask the
+// store for it).
+enum Change {
+  // Runs a dead or cancelled job again, from its first try.
+  Retry = "retry"
+  // Cancels a job that waits.
+  Cancel = "cancel"
+  // Deletes a job that isn't running.
+  Delete = "delete"
+}
+
+// A state as the stores' SQL takes it: "" for all.
+fn state_text(s: State?) -> String {
+  match s {
+    some(x) -> x.text()
+    none -> ""
+  }
+}
+
+// A state read from a store's row or from a request.
+fn state_from(text: String) -> State! {
+  State.from(text) catch {
+    return Invalid("queue: a job is ready, running, done, dead or cancelled, not {text}")
+  }
+}
+
+// A job as a store keeps it.
+type Stored {
+  id: Int
+  queue: String
+  kind: String
+  payload: String
+  state: State
+  attempt: Int
+  max_attempts: Int
+  last_error: String
+  result: String
+  progress: String
+  run_at_ms: Int
+  meta: Map[String, String]
+}
+
+/*
+  Locks, counters, values and lists with a time to live, shared by every
+  worker: what limits, batches, sequences, groups, pauses and
+  `on_one_server` need. Stores that are databases or Redis keep them;
+  give one to the others with `store.with_coord(...)`.
+
+    lock      takes `key` for ms if nobody has it: whether it did
+    unlock    lets it go
+    add       adds to a counter (made at 0, kept ms), gives its new value
+    get, set  a value (set keeps it ms, or always with 0)
+    forget    removes a key of any kind
+    append    adds to the end of a list (kept ms), gives its length
+    shift     takes the first item of a list
+    take      takes the whole list
+*/
+type Coord {
+  lock: fn(String, Int) -> Bool!
+  unlock: fn(String) -> !
+  add: fn(String, Int, Int) -> Int!
+  get: fn(String) -> String?!
+  set: fn(String, String, Int) -> !
+  forget: fn(String) -> !
+  append: fn(String, String, Int) -> Int!
+  shift: fn(String) -> String?!
+  take: fn(String) -> List[String]!
+}
+
+fn need_coord(s: Store, what: String) -> Coord! {
+  match s.coord {
+    some(c) -> c
+    none -> Invalid("queue: {what} needs locks and counters, which the {s.name} store can't keep: give it some with store.with_coord(...)")
+  }
+}

@@ -1,0 +1,26 @@
+/*
+  A store for tests, and what was pushed to it.
+*/
+
+import jobs.managing.{list}
+import stores.memory.{memory}
+import stores.stores.{Store, Stored}
+
+// A store for tests: jobs are kept in memory and nothing runs them until
+// a worker's `drain()` does. Check what was pushed with `queue.pushed`.
+fn fake() -> Store {
+  var s = memory()
+  s.name = "fake"
+  s
+}
+
+// The jobs of `kind` pushed to `s` that haven't run yet, oldest first.
+fn pushed(s: Store, kind: String) -> List[Stored]! {
+  var out: List[Stored] = []
+  for st in list(s, stores.Ready, "", 1_000_000)? {
+    if st.kind == kind {
+      out.push(st)
+    }
+  }
+  out
+}

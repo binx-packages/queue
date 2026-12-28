@@ -1,0 +1,44 @@
+/*
+  What both checks use: a difference as a failure that names what was
+  expected, and waking.
+*/
+
+import jobs.jobs.{job}
+import jobs.managing.{find, push}
+import stores.stores.{Store, Stored}
+
+fn expect(what: String, got: String, want: String) -> ! {
+  if got != want {
+    return Failed("queue store check: {what}: got {got}, expected {want}")
+  }
+}
+
+fn expect_int(what: String, got: Int, want: Int) -> ! {
+  expect(what, "{got}", "{want}")
+}
+
+fn expect_true(what: String, got: Bool) -> ! {
+  expect(what, "{got}", "true")
+}
+
+fn found(s: Store, id: Int) -> Stored! {
+  match find(s, id)? {
+    some(st) -> st
+    none -> Failed("queue store check: job {id} wasn't found")
+  }
+}
+
+fn check_wake(s: Store, q: String) -> ! {
+  let wake = s.wake
+  match wake([q])? {
+    none -> {}
+    some(w) -> {
+      let _ = push(s, job("check", "w").on_queue("{q}-other"))?
+      let _ = push(s, job("check", "w").on_queue(q))?
+      let got = w.ch.receive_within(5000).value() ?? "(nothing)"
+      expect("a push wakes its queue's workers", got, q)
+      let stop = w.stop
+      stop()
+    }
+  }
+}

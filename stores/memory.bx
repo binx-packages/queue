@@ -1,0 +1,600 @@
+/*
+  The memory store: jobs kept by a process of this program.
+*/
+
+import time
+import jobs.jobs.{Job, first_run, listed}
+import stores.stores.{Change, Coord, Finish, State, Store, Stored, Wake, state_text}
+
+/*
+  Jobs kept in this program's memory, by a process of their own: for tests
+  and scripts. Nothing survives a restart. Every process of the program
+  shares it, and it keeps locks and counters too.
+
+    let store = queue.memory()
+*/
+fn memory() -> Store {
+  let box: Channel[fn(Mem) -> Mem] = channel()
+  spawn keep_memory(box)
+
+  let c = Coord(
+    fn(key: String, ms: Int) -> Bool! { ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.lock(key, ms, r) }) },
+    fn(key: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.forget(key) }) },
+    fn(key: String, by: Int, ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.add(key, by, ms, r) }) },
+    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[TextReply]) -> Mem { m.get(key, r) }) },
+    fn(key: String, value: String, ms: Int) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.set(key, value, ms) }) },
+    fn(key: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.forget(key) }) },
+    fn(key: String, value: String, ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.append(key, value, ms, r) }) },
+    fn(key: String) -> String?! { ask_text(box, fn(m: Mem, r: Channel[TextReply]) -> Mem { m.shift(key, r) }) },
+    fn(key: String) -> List[String]! { ask_texts(box, fn(m: Mem, r: Channel[List[String]]) -> Mem { m.take(key, r) }) },
+  )
+
+  Store(
+    "memory",
+    fn(jobs: List[Job]) -> List[Int]! { ask_ints(box, fn(m: Mem, r: Channel[List[Int]]) -> Mem { m.push(jobs, r) }) },
+    fn(name: String, n: Int) -> List[Job]! { ask_jobs(box, fn(m: Mem, r: Channel[List[Job]]) -> Mem { m.claim(name, n, r) }) },
+    fn(j: Job, f: Finish) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.finish(j, f) }) },
+    fn(id: Int, progress: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.touch(id, progress) }) },
+    fn(id: Int) -> Stored?! { ask_found(box, fn(m: Mem, r: Channel[StoredReply]) -> Mem { m.find(id, r) }) },
+    fn(state: State?, name: String, n: Int) -> List[Stored]! { ask_stored(box, fn(m: Mem, r: Channel[List[Stored]]) -> Mem { m.list(state, name, n, r) }) },
+    fn(id: Int, what: Change) -> Bool! { ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.change(id, what, r) }) },
+    fn(name: String, state: State?) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.clear(name, state, r) }) },
+    fn() -> Map[String, Int]! { ask_counts(box, fn(m: Mem, r: Channel[Map[String, Int]]) -> Mem { m.counts(r) }) },
+    fn(grace: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.rescue(grace, r) }) },
+    fn(ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.prune(ms, r) }) },
+    fn(names: List[String]) -> Wake?! {
+      let ch: Channel[String] = channel()
+      let id = ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.watch(names, ch, r) })?
+      Wake(ch, fn() { mem_do(box, fn(m: Mem) -> Mem { m.unwatch(id) }) catch _ {} })
+    },
+    c,
+    fn() {},
+  )
+}
+
+// ================================================================ asking the process
+
+// The memory store's process: it alone holds the jobs, and runs each
+// request on them in turn.
+private fn keep_memory(box: Channel[fn(Mem) -> Mem]) {
+  var m = Mem(1, {}, [], {}, {})
+  for f in box {
+    m = f(m)
+  }
+}
+
+private fn mem_do(box: Channel[fn(Mem) -> Mem], f: fn(Mem) -> Mem) -> ! {
+  box.send(f)
+}
+
+private fn ask_bool(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Bool]) -> Mem) -> Bool! {
+  let r: Channel[Bool] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? false
+}
+
+private fn ask_int(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Int]) -> Mem) -> Int! {
+  let r: Channel[Int] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? 0
+}
+
+// Answers that may be "there's none": a channel can't carry a bare `none`.
+type TextReply {
+  value: String?
+}
+
+type StoredReply {
+  job: Stored?
+}
+
+private fn ask_text(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[TextReply]) -> Mem) -> String?! {
+  let r: Channel[TextReply] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  let reply = r.receive() ?? TextReply(none)
+  reply.value
+}
+
+private fn ask_texts(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[String]]) -> Mem) -> List[String]! {
+  let r: Channel[List[String]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_ints(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Int]]) -> Mem) -> List[Int]! {
+  let r: Channel[List[Int]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_jobs(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Job]]) -> Mem) -> List[Job]! {
+  let r: Channel[List[Job]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_found(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[StoredReply]) -> Mem) -> Stored?! {
+  let r: Channel[StoredReply] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  let reply = r.receive() ?? StoredReply(none)
+  reply.job
+}
+
+private fn ask_stored(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[List[Stored]]) -> Mem) -> List[Stored]! {
+  let r: Channel[List[Stored]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? []
+}
+
+private fn ask_counts(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Map[String, Int]]) -> Mem) -> Map[String, Int]! {
+  let r: Channel[Map[String, Int]] = channel(1)
+  box.send(fn(m: Mem) -> Mem { f(m, r) })
+  r.receive() ?? {}
+}
+
+// ================================================================ what it holds
+
+// A job in memory, with what the store knows about it.
+type Rec {
+  job: Job
+  state: State
+  run_at: Int
+  inserted: Int
+  started: Int
+  finished: Int
+  last_error: String
+  result: String
+  progress: String
+
+  fn stored(self) -> Stored {
+    Stored(self.job.id, self.job.queue, self.job.kind, self.job.payload, self.state, self.job.attempt,
+      self.job.max_attempts, self.last_error, self.result, self.progress, self.run_at, self.job.meta)
+  }
+}
+
+// A value or a list with the moment it expires (Unix ms, 0 for never).
+type Kept {
+  value: String
+  items: List[String]
+  expires: Int
+}
+
+type Waker {
+  id: Int
+  names: List[String]
+  ch: Channel[String]
+}
+
+// Everything the memory store holds.
+type Mem {
+  next_id: Int
+  jobs: Map[Int, Rec]
+  wakers: List[Waker]
+  kv: Map[String, Kept]
+  ids_by_key: Map[String, Int]
+
+  // ------------------------------------------------ jobs
+
+  fn push(self, jobs: List[Job], r: Channel[List[Int]]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var ids: List[Int] = []
+    for j in jobs {
+      match m.taken(j, now) {
+        some(id) -> {
+          ids.push(id)
+          continue
+        }
+        none -> {}
+      }
+      var x = j
+      x.id = m.next_id
+      x.attempt = 0
+      m.next_id += 1
+      m.jobs[x.id] = Rec(x, stores.Ready, first_run(j, now), now, 0, 0, "", "", "")
+      match j.unique_key {
+        some(k) -> m.ids_by_key[k] = x.id
+        none -> {}
+      }
+      ids.push(x.id)
+      for w in m.wakers {
+        if listed(w.names, x.queue) {
+          w.ch.send(x.queue)
+        }
+      }
+    }
+    r.send(ids)
+    m
+  }
+
+  // The job holding `j`'s unique key, if one does.
+  private fn taken(self, j: Job, now: Int) -> Int? {
+    let key = j.unique_key ?? ""
+    if key == "" {
+      return none
+    }
+    let id = self.ids_by_key[key] ?? 0
+    match self.jobs[id] {
+      none -> none
+      some(rec) -> {
+        if rec.job.unique_for_ms > 0 {
+          if now < rec.inserted + rec.job.unique_for_ms {
+            return id
+          }
+          return none
+        }
+        if rec.job.unique_until_start {
+          if rec.state == stores.Ready {
+            return id
+          }
+          return none
+        }
+        if rec.state == stores.Dead or rec.state == stores.Cancelled {
+          return none
+        }
+        id
+      }
+    }
+  }
+
+  fn claim(self, name: String, n: Int, r: Channel[List[Job]]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var due: List[Rec] = []
+    for rec in m.jobs.values() {
+      if rec.state == stores.Ready and rec.job.queue == name and rec.run_at <= now {
+        due.push(rec)
+      }
+    }
+    due = sort_recs(due, before)
+    var out: List[Job] = []
+    for rec in due {
+      if out.len() >= n {
+        break
+      }
+      var x = rec
+      x.state = stores.InProgress
+      x.started = now
+      x.job.attempt += 1
+      m.jobs[x.job.id] = x
+      out.push(x.job)
+    }
+    r.send(out)
+    m
+  }
+
+  fn finish(self, j: Job, f: Finish) -> Mem {
+    var m = self
+    match m.jobs[j.id] {
+      none -> {}
+      some(rec) -> {
+        if rec.state != stores.InProgress {
+          return m
+        }
+        var x = rec
+        let now = time.now().unix_ms()
+        x.state = f.state
+        x.last_error = f.error
+        x.result = f.result
+        x.job.exceptions = f.errors
+        x.job.meta = j.meta
+        if not f.counted {
+          x.job.attempt -= 1
+        }
+        if f.state == stores.Ready {
+          x.run_at = now + f.retry_in_ms
+        } else {
+          x.finished = now
+        }
+        m.jobs[j.id] = x
+      }
+    }
+    m
+  }
+
+  fn touch(self, id: Int, progress: String) -> Mem {
+    var m = self
+    match m.jobs[id] {
+      some(rec) -> {
+        var x = rec
+        x.progress = progress
+        m.jobs[id] = x
+      }
+      none -> {}
+    }
+    m
+  }
+
+  fn find(self, id: Int, r: Channel[StoredReply]) -> Mem {
+    match self.jobs[id] {
+      some(rec) -> r.send(StoredReply(rec.stored()))
+      none -> r.send(StoredReply(none))
+    }
+    self
+  }
+
+  fn list(self, state: State?, name: String, n: Int, r: Channel[List[Stored]]) -> Mem {
+    let wanted = state_text(state)
+    var picked: List[Rec] = []
+    for rec in self.jobs.values() {
+      if (wanted == "" or rec.state.text() == wanted) and (name == "" or rec.job.queue == name) {
+        picked.push(rec)
+      }
+    }
+    var out: List[Stored] = []
+    for rec in sort_recs(picked, lower_id) {
+      if out.len() >= n {
+        break
+      }
+      out.push(rec.stored())
+    }
+    r.send(out)
+    self
+  }
+
+  fn change(self, id: Int, what: Change, r: Channel[Bool]) -> Mem {
+    var m = self
+    match m.jobs[id] {
+      none -> r.send(false)
+      some(rec) -> {
+        var x = rec
+        if what == stores.Retry and (rec.state == stores.Dead or rec.state == stores.Cancelled) {
+          x.state = stores.Ready
+          x.job.attempt = 0
+          x.run_at = time.now().unix_ms()
+          x.finished = 0
+          m.jobs[id] = x
+          for w in m.wakers {
+            if listed(w.names, x.job.queue) {
+              w.ch.send(x.job.queue)
+            }
+          }
+          r.send(true)
+        } else if what == stores.Cancel and rec.state == stores.Ready {
+          x.state = stores.Cancelled
+          x.finished = time.now().unix_ms()
+          m.jobs[id] = x
+          r.send(true)
+        } else if what == stores.Delete and rec.state != stores.InProgress {
+          m.jobs.remove(id)
+          r.send(true)
+        } else {
+          r.send(false)
+        }
+      }
+    }
+    m
+  }
+
+  fn clear(self, name: String, state: State?, r: Channel[Int]) -> Mem {
+    var m = self
+    var gone = 0
+    for id in m.jobs.keys() {
+      let rec = m.jobs[id] ?? panic("queue: unreachable")
+      let state_ok = match state {
+        some(x) -> rec.state == x
+        none -> rec.state != stores.InProgress
+      }
+      if state_ok and (name == "" or rec.job.queue == name) {
+        m.jobs.remove(id)
+        gone += 1
+      }
+    }
+    r.send(gone)
+    m
+  }
+
+  fn counts(self, r: Channel[Map[String, Int]]) -> Mem {
+    var out: Map[String, Int] = {}
+    for rec in self.jobs.values() {
+      let key = "{rec.job.queue}/{rec.state}"
+      out[key] = (out[key] ?? 0) + 1
+    }
+    r.send(out)
+    self
+  }
+
+  fn rescue(self, grace: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var n = 0
+    for id in m.jobs.keys() {
+      let rec = m.jobs[id] ?? panic("queue: unreachable")
+      if rec.state == stores.InProgress and rec.started < now - rec.job.timeout_ms - grace {
+        var x = rec
+        x.last_error = "its worker stopped while running it"
+        if x.job.attempt >= x.job.max_attempts {
+          x.state = stores.Dead
+          x.finished = now
+        } else {
+          x.state = stores.Ready
+          x.run_at = now
+        }
+        m.jobs[id] = x
+        n += 1
+      }
+    }
+    r.send(n)
+    m
+  }
+
+  fn prune(self, ms: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    let now = time.now().unix_ms()
+    var n = 0
+    for id in m.jobs.keys() {
+      let rec = m.jobs[id] ?? panic("queue: unreachable")
+      if (rec.state == stores.Done or rec.state == stores.Cancelled) and rec.finished < now - ms {
+        m.jobs.remove(id)
+        n += 1
+      }
+    }
+    r.send(n)
+    m
+  }
+
+  fn watch(self, names: List[String], ch: Channel[String], r: Channel[Int]) -> Mem {
+    var m = self
+    m.next_id += 1
+    m.wakers.push(Waker(m.next_id, names, ch))
+    r.send(m.next_id)
+    m
+  }
+
+  fn unwatch(self, id: Int) -> Mem {
+    var m = self
+    var kept: List[Waker] = []
+    for w in m.wakers {
+      if w.id == id {
+        w.ch.close()
+      } else {
+        kept.push(w)
+      }
+    }
+    m.wakers = kept
+    m
+  }
+
+  // ------------------------------------------------ locks and counters
+
+  // The key's entry, if it hasn't expired.
+  private fn live(self, key: String) -> Kept? {
+    match self.kv[key] {
+      none -> none
+      some(k) -> {
+        if k.expires > 0 and k.expires <= time.now().unix_ms() {
+          return none
+        }
+        k
+      }
+    }
+  }
+
+  fn lock(self, key: String, ms: Int, r: Channel[Bool]) -> Mem {
+    var m = self
+    match m.live(key) {
+      some(_) -> r.send(false)
+      none -> {
+        m.kv[key] = Kept("locked", [], expiry(ms))
+        r.send(true)
+      }
+    }
+    m
+  }
+
+  fn add(self, key: String, by: Int, ms: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    var kept = m.live(key) ?? Kept("0", [], expiry(ms))
+    let n = (kept.value.to_int() ?? 0) + by
+    kept.value = "{n}"
+    m.kv[key] = kept
+    r.send(n)
+    m
+  }
+
+  fn get(self, key: String, r: Channel[TextReply]) -> Mem {
+    match self.live(key) {
+      some(k) -> r.send(TextReply(k.value))
+      none -> r.send(TextReply(none))
+    }
+    self
+  }
+
+  fn set(self, key: String, value: String, ms: Int) -> Mem {
+    var m = self
+    m.kv[key] = Kept(value, [], expiry(ms))
+    m
+  }
+
+  fn forget(self, key: String) -> Mem {
+    var m = self
+    m.kv.remove(key)
+    m
+  }
+
+  fn append(self, key: String, value: String, ms: Int, r: Channel[Int]) -> Mem {
+    var m = self
+    var kept = m.live(key) ?? Kept("", [], expiry(ms))
+    kept.items.push(value)
+    m.kv[key] = kept
+    r.send(kept.items.len())
+    m
+  }
+
+  fn shift(self, key: String, r: Channel[TextReply]) -> Mem {
+    var m = self
+    match m.live(key) {
+      none -> r.send(TextReply(none))
+      some(k) -> {
+        if k.items.len() == 0 {
+          r.send(TextReply(none))
+          return m
+        }
+        var x = k
+        r.send(TextReply(k.items[0]))
+        x.items = rest_of(k.items)
+        m.kv[key] = x
+      }
+    }
+    m
+  }
+
+  fn take(self, key: String, r: Channel[List[String]]) -> Mem {
+    var m = self
+    match m.live(key) {
+      none -> r.send([])
+      some(k) -> {
+        r.send(k.items)
+        m.kv.remove(key)
+      }
+    }
+    m
+  }
+}
+
+// ================================================================ small steps
+
+private fn expiry(ms: Int) -> Int {
+  if ms > 0 {
+    return time.now().unix_ms() + ms
+  }
+  0
+}
+
+private fn rest_of(items: List[String]) -> List[String] {
+  var out: List[String] = []
+  for i in 1..items.len() {
+    out.push(items[i])
+  }
+  out
+}
+
+// Records in order: an insertion sort.
+private fn sort_recs(recs: List[Rec], first: fn(Rec, Rec) -> Bool) -> List[Rec] {
+  var out = recs
+  for i in 1..out.len() {
+    let x = out[i]
+    var k = i - 1
+    while k >= 0 and first(x, out[k]) {
+      out[k + 1] = out[k]
+      k -= 1
+    }
+    out[k + 1] = x
+  }
+  out
+}
+
+// By priority, then when due, then id: the order jobs run in.
+private fn before(a: Rec, b: Rec) -> Bool {
+  if a.job.priority != b.job.priority {
+    return a.job.priority < b.job.priority
+  }
+  if a.run_at != b.run_at {
+    return a.run_at < b.run_at
+  }
+  a.job.id < b.job.id
+}
+
+private fn lower_id(a: Rec, b: Rec) -> Bool {
+  a.job.id < b.job.id
+}

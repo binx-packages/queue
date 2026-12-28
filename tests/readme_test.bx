@@ -100,7 +100,7 @@ fn test_the_readme() -> ! {
   })
     .around_kind("charge", needs_open_store)
     .on_event(fn(e: queue.Event) {
-    if e.what == "dead" {
+    if e.what == queue.JobDead {
       alert("{e.job.kind} {e.job.id} died: {e.error}")
     }
   })
@@ -115,13 +115,13 @@ fn test_the_readme() -> ! {
 
   let found = queue.find(jobs, 1)?
   let _ = found
-  queue.list(jobs, "ready", "emails", 50)?
+  queue.list(jobs, queue.Ready, "emails", 50)?
   queue.dead(jobs, 50)?
   queue.retry(jobs, 1)?
   queue.retry_all(jobs, "emails")?
   queue.cancel(jobs, 1)?
   queue.delete(jobs, 1)?
-  queue.clear(jobs, "emails", "dead")?
+  queue.clear(jobs, "emails", queue.Dead)?
   queue.counts(jobs)?
   queue.size(jobs, "emails")?
   queue.pause(jobs, "emails")?
@@ -142,5 +142,5 @@ fn test_the_readme() -> ! {
   assert_eq(pushed.len(), 1)
   queue.worker(fake).handle("send_receipt", send_receipt).drain()?
   let sent = queue.find(fake, pushed[0].id)? ?? panic("the job is gone")
-  assert_eq(sent.state, "done")
+  assert_eq(sent.state, queue.Done)
 }

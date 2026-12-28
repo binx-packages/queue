@@ -10,10 +10,10 @@ import time
 
 // ------------------------------------------------------------ helpers
 
-fn state(s: queue.Store, id: Int) -> String! {
+fn state(s: queue.Store, id: Int) -> queue.State! {
   match queue.find(s, id)? {
     some(st) -> st.state
-    none -> "gone"
+    none -> Failed("job {id} not found")
   }
 }
 
@@ -25,7 +25,7 @@ fn stored(s: queue.Store, id: Int) -> queue.Stored! {
 }
 
 // Runs what's due, again and again, until `id` is in `want` (up to 5 s).
-fn drain_until(w: queue.Worker, s: queue.Store, id: Int, want: String) -> String! {
+fn drain_until(w: queue.Worker, s: queue.Store, id: Int, want: queue.State) -> queue.State! {
   let until = time.now_ms() + 5000
   var now = state(s, id)
   while now != want and time.now_ms() < until {
@@ -127,7 +127,7 @@ fn test_a_job_that_works() -> ! {
   let id = queue.push(s, queue.job("ok", ""))
   let w = queue.worker(s).handle("ok", ok_job)
   assert_eq(w.drain(), 1)
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
   assert_eq(w.drain(), 0)
 }
 
@@ -135,7 +135,7 @@ fn test_failures_are_tried_again_then_set_aside() -> ! {
   let s = queue.memory()
   let id = queue.push(s, queue.job("fail", "the order").tries(3).backoff([0]))
   let w = queue.worker(s).handle("fail", failing)
-  assert_eq(drain_until(w, s, id, "dead"), "dead")
+  assert_eq(drain_until(w, s, id, queue.Dead), queue.Dead)
   let st = stored(s, id)
   assert_eq(st.attempt, 3)
   assert_eq(st.last_error, "no luck with the order")
@@ -153,7 +153,7 @@ fn test_wrong_input_cancels() -> ! {
   let s = queue.memory()
   let id = queue.push(s, queue.job("bad", "42"))
   queue.worker(s).handle("bad", bad_input).drain()
-  assert_eq(state(s, id), "cancelled")
+  assert_eq(state(s, id), queue.Cancelled)
   assert_eq(stored(s, id).last_error, "not an order: 42")
 }
 
@@ -175,28 +175,28 @@ fn test_release_snooze_fail_and_cancel() -> ! {
     .handle("release_last", fn(_j: queue.Job) -> ! { queue.release(0) })
 
   let r = queue.push(s, queue.job("release", ""))
-  assert_eq(drain_until(w, s, r, "done"), "done")
+  assert_eq(drain_until(w, s, r, queue.Done), queue.Done)
   assert_eq(stored(s, r).attempt, 2)
 
   let z = queue.push(s, queue.job("snooze", ""))
   w.drain()
   let st = stored(s, z)
-  assert_eq(st.state, "ready")
+  assert_eq(st.state, queue.Ready)
   assert_eq(st.attempt, 0)
   assert_eq(st.run_at_ms > time.now().unix_ms() + 3_000_000, true)
 
   let f = queue.push(s, queue.job("fail", ""))
   w.drain()
-  assert_eq(state(s, f), "dead")
+  assert_eq(state(s, f), queue.Dead)
   assert_eq(stored(s, f).last_error, "the card was refused")
 
   let c = queue.push(s, queue.job("cancel", ""))
   w.drain()
-  assert_eq(state(s, c), "cancelled")
+  assert_eq(state(s, c), queue.Cancelled)
 
   let l = queue.push(s, queue.job("release_last", "").tries(1))
   w.drain()
-  assert_eq(state(s, l), "dead")
+  assert_eq(state(s, l), queue.Dead)
   assert_eq(stored(s, l).last_error, "released after its last try")
 }
 
@@ -207,9 +207,9 @@ fn test_time_limits() -> ! {
   let a = queue.push(s, queue.job("slow", "").with_timeout(50).backoff([3_600_000]))
   let b = queue.push(s, queue.job("slow", "").with_timeout(50).fail_when_too_long())
   w.drain()
-  assert_eq(state(s, a), "ready")
+  assert_eq(state(s, a), queue.Ready)
   assert_eq(stored(s, a).last_error, "timed out after 50 ms")
-  assert_eq(state(s, b), "dead")
+  assert_eq(state(s, b), queue.Dead)
 }
 
 fn test_crashes_and_stops() -> ! {
@@ -235,13 +235,13 @@ fn test_how_many_errors_and_until_when() -> ! {
   let s = queue.memory()
   let w = queue.worker(s).handle("fail", failing)
   let a = queue.push(s, queue.job("fail", "").max_errors(2).backoff([0]))
-  assert_eq(drain_until(w, s, a, "dead"), "dead")
+  assert_eq(drain_until(w, s, a, queue.Dead), queue.Dead)
   assert_eq(stored(s, a).attempt, 2)
 
   let past = time.from_unix_ms(time.now().unix_ms() - 1000)
   let b = queue.push(s, queue.job("fail", "").retry_until(past))
   w.drain()
-  assert_eq(state(s, b), "dead")
+  assert_eq(state(s, b), queue.Dead)
 }
 
 fn test_backoff() -> ! {
@@ -276,7 +276,7 @@ fn test_results_and_progress() -> ! {
     time.sleep(10)
   }
   assert_eq(stored(s, id).progress, "half way")
-  assert_eq(drain_until(w, s, id, "done"), "done")
+  assert_eq(drain_until(w, s, id, queue.Done), queue.Done)
   assert_eq(stored(s, id).result, "report.pdf")
   r.stop()
 
@@ -295,7 +295,7 @@ fn test_retry_cancel_delete_and_counts() -> ! {
   assert_eq(queue.counts(s)["default/dead"] ?? 0, 1)
   assert_eq(queue.retry_all(s, ""), 2)
   assert_eq(queue.size(s, "default"), 1)
-  assert_eq(queue.list(s, "ready", "", 10).len(), 2)
+  assert_eq(queue.list(s, queue.Ready, "", 10).len(), 2)
   assert_eq(queue.cancel(s, a), true)
   assert_eq(queue.cancel(s, a), false)
   assert_eq(queue.retry(s, a), true)
@@ -303,7 +303,7 @@ fn test_retry_cancel_delete_and_counts() -> ! {
   assert_eq(queue.delete(s, b), false)
   assert_eq(queue.cancel(s, 999), false)
   assert_eq(queue.delete(s, 999), false)
-  assert_eq(queue.clear(s, "", ""), 1)
+  assert_eq(queue.clear(s, "", none), 1)
 }
 
 fn test_pausing_a_queue() -> ! {
@@ -316,7 +316,7 @@ fn test_pausing_a_queue() -> ! {
   queue.resume(s, "default")
   assert_eq(queue.paused(s, "default"), false)
   assert_eq(w.drain(), 1)
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
 }
 
 fn no_coord() -> queue.Store {
@@ -517,7 +517,7 @@ fn test_grouped_jobs_run_as_one() -> ! {
   time.sleep(60)
   w.drain()
   assert_eq(seen("digest"), "[\"late\",\"later\"]")
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
 }
 
 fn test_a_group_already_taken() -> ! {
@@ -549,7 +549,7 @@ fn test_jobs_in_sequence() -> ! {
     time.sleep(20)
   }
   assert_eq(got, "123")
-  assert_eq(state(s, first), "done")
+  assert_eq(state(s, first), queue.Done)
 
   // A cancelled one lets the next go.
   let a = queue.push(s, queue.job("ledger", "a").in_sequence("acct2").delay(3_600_000))
@@ -577,15 +577,15 @@ fn test_without_overlapping() -> ! {
   let b = queue.push(s, queue.job("import", "").without_overlapping("file.csv"))
   let r = w.serve("default", 2).start()
   let until = time.now_ms() + 5000
-  while state(s, a) != "done" and time.now_ms() < until {
+  while state(s, a) != queue.Done and time.now_ms() < until {
     time.sleep(10)
   }
   // The second waited for the first.
-  assert_eq(stored(s, b).last_error == "another job of `file.csv` is running" or state(s, b) == "done", true)
-  while state(s, b) != "done" and time.now_ms() < until + 5000 {
+  assert_eq(stored(s, b).last_error == "another job of `file.csv` is running" or state(s, b) == queue.Done, true)
+  while state(s, b) != queue.Done and time.now_ms() < until + 5000 {
     time.sleep(10)
   }
-  assert_eq(state(s, b), "done")
+  assert_eq(state(s, b), queue.Done)
   r.stop()
 }
 
@@ -596,10 +596,10 @@ fn test_a_rate_limit() -> ! {
   let w = queue.worker(s).handle("call", ok_job).limit("call", 2, 3_600_000)
   let ids = queue.push_all(s, [queue.job("call", "1"), queue.job("call", "2"), queue.job("call", "3")])
   w.drain()
-  assert_eq(state(s, ids[0]), "done")
-  assert_eq(state(s, ids[1]), "done")
+  assert_eq(state(s, ids[0]), queue.Done)
+  assert_eq(state(s, ids[1]), queue.Done)
   let held = stored(s, ids[2])
-  assert_eq(held.state, "ready")
+  assert_eq(held.state, queue.Ready)
   assert_eq(held.attempt, 0)
   assert_eq(held.last_error, "over its limit of 2 per 3600000 ms")
 }
@@ -611,7 +611,7 @@ fn test_at_most_n_at_once() -> ! {
   let r = w.start()
   let until = time.now_ms() + 5000
   var saw_wait = false
-  while (state(s, ids[0]) != "done" or state(s, ids[1]) != "done") and time.now_ms() < until {
+  while (state(s, ids[0]) != queue.Done or state(s, ids[1]) != queue.Done) and time.now_ms() < until {
     for id in ids {
       if stored(s, id).last_error == "1 of `heavy` already running" {
         saw_wait = true
@@ -621,8 +621,8 @@ fn test_at_most_n_at_once() -> ! {
   }
   r.stop()
   assert_eq(saw_wait, true)
-  assert_eq(state(s, ids[0]), "done")
-  assert_eq(state(s, ids[1]), "done")
+  assert_eq(state(s, ids[0]), queue.Done)
+  assert_eq(state(s, ids[1]), queue.Done)
 }
 
 fn test_throttling_after_errors() -> ! {
@@ -695,7 +695,7 @@ fn test_the_events() -> ! {
     .handle("release", fn(_j: queue.Job) -> ! { queue.release(3_600_000) })
     .on_event(fn(e: queue.Event) {
     let ch: Channel[String] = channel_named("events2")
-    ch.send(e.what)
+    ch.send(e.what.text())
   })
   queue.push_all(s, [queue.job("fail", "").backoff([3_600_000]), queue.job("fail", "").tries(1),
     queue.job("bad", ""), queue.job("snooze", ""), queue.job("release", "")])
@@ -714,10 +714,10 @@ fn test_a_worker_runs_jobs() -> ! {
   let r = queue.worker(s).handle("ok", ok_job).poll_every(20).start()
   let id = queue.push(s, queue.job("ok", ""))
   let until = time.now_ms() + 5000
-  while state(s, id) != "done" and time.now_ms() < until {
+  while state(s, id) != queue.Done and time.now_ms() < until {
     time.sleep(5)
   }
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
   // Many at once.
   var ids: List[Int] = []
   for i in 0..200 {
@@ -729,7 +729,7 @@ fn test_a_worker_runs_jobs() -> ! {
   while left > 0 and time.now_ms() < until + 10_000 {
     left = 0
     for i in 0..ids.len() {
-      if state(s, ids[i]) != "done" {
+      if state(s, ids[i]) != queue.Done {
         left += 1
       }
     }
@@ -755,23 +755,23 @@ fn test_stopping_gracefully() -> ! {
   let r = w.start()
   let id = queue.push(s, queue.job("slow", ""))
   let until = time.now_ms() + 5000
-  while state(s, id) != "running" and time.now_ms() < until {
+  while state(s, id) != queue.InProgress and time.now_ms() < until {
     time.sleep(5)
   }
   r.stop_gracefully(5000)
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
   // A job pushed after isn't taken.
   let later = queue.push(s, queue.job("slow", ""))
   time.sleep(100)
-  assert_eq(state(s, later), "ready")
+  assert_eq(state(s, later), queue.Ready)
 
   // One that runs past the time: stopped.
   let r2 = queue.worker(s).handle("slow", fn(_j: queue.Job) -> ! { time.sleep(5000) }).poll_every(20).start()
-  while state(s, later) != "running" and time.now_ms() < until + 5000 {
+  while state(s, later) != queue.InProgress and time.now_ms() < until + 5000 {
     time.sleep(5)
   }
   r2.stop_gracefully(50)
-  assert_eq(state(s, later), "running")
+  assert_eq(state(s, later), queue.InProgress)
 }
 
 fn test_stopping_a_worker_that_waits() -> ! {
@@ -791,10 +791,10 @@ fn test_a_worker_that_waits_for_a_poll() -> ! {
   let r = queue.worker(s).handle("ok", ok_job).poll_every(20).start()
   let id = queue.push(s, queue.job("ok", ""))
   let until = time.now_ms() + 5000
-  while state(s, id) != "done" and time.now_ms() < until {
+  while state(s, id) != queue.Done and time.now_ms() < until {
     time.sleep(5)
   }
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
   r.stop()
 }
 
@@ -814,7 +814,7 @@ fn test_a_store_that_fails() -> ! {
   let id = queue.push(t, queue.job("ok", ""))
   t.finish = fn(_j: queue.Job, _f: queue.Finish) -> ! { Unavailable("the database is down") }
   queue.worker(t).handle("ok", ok_job).save_for(50).drain()
-  assert_eq(state(t, id), "running")
+  assert_eq(state(t, id), queue.InProgress)
 }
 
 // A store that refuses the end of a job `times` times, with this failure.
@@ -856,7 +856,7 @@ fn test_the_end_of_a_job_is_saved_again() -> ! {
   let tries: Channel[Int] = channel()
   let t = refuses(s, 3, tries, fn() -> ! { Conflict("mysql: Deadlock found when trying to get lock [1213]") })
   queue.worker(t).handle("ok", ok_job).drain()
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
   assert_eq(how_many(tries), 4)
 
   // A failure that trying again can't change: once.
@@ -864,7 +864,7 @@ fn test_the_end_of_a_job_is_saved_again() -> ! {
   let tries2: Channel[Int] = channel()
   let u = refuses(s, 3, tries2, fn() -> ! { Invalid("mysql: Data too long for column 'result' [1406]") })
   queue.worker(u).handle("ok", ok_job).drain()
-  assert_eq(state(s, id2), "running")
+  assert_eq(state(s, id2), queue.InProgress)
   assert_eq(how_many(tries2), 1)
 }
 
@@ -873,10 +873,10 @@ fn test_run_until_stopped() -> ! {
   let p = spawn run_worker(s)
   let id = queue.push(s, queue.job("ok", ""))
   let until = time.now_ms() + 5000
-  while state(s, id) != "done" and time.now_ms() < until {
+  while state(s, id) != queue.Done and time.now_ms() < until {
     time.sleep(5)
   }
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
   p.stop()
 }
 
@@ -1014,6 +1014,11 @@ fn request(method: String, path: String, header: String) -> http.Request {
   http.Request(method, parts[0], q, "HTTP/1.1", "{method} {path} HTTP/1.1\r\n{header}", "")
 }
 
+// How many jobs a JSON answer holds.
+fn json_ids(body: String) -> Int {
+  body.split("\"id\":").len() - 1
+}
+
 fn test_the_dashboard() -> ! {
   let s = queue.memory()
   let w = queue.worker(s).handle("fail", failing)
@@ -1042,6 +1047,14 @@ fn test_the_dashboard() -> ! {
   assert_eq(c.body.contains("\"e mails/dead\":1"), true)
   let j = board(request("GET", "/jobs/api/jobs?state=dead&n=5&queue=e+mails", admin))
   assert_eq(j.body.contains("\"id\":{dead}"), true)
+
+  // Every job, whatever its state; a state that doesn't exist is refused.
+  assert_eq(json_ids(board(request("GET", "/jobs/api/jobs", admin)).body), 2)
+  assert_eq(json_ids(board(request("GET", "/jobs/api/jobs?state=", admin)).body), 2)
+  let typo = board(request("GET", "/jobs/api/jobs?state=deda", admin))
+  assert_eq(typo.code, 422)
+  assert_eq(typo.body.contains("a job is ready, running, done, dead or cancelled, not deda"), true)
+  assert_eq(board(request("GET", "/jobs?state=deda", admin)).code, 422)
 
   // Changes need the header.
   assert_eq(board(request("POST", "/jobs/jobs/{dead}/retry", admin)).code, 403)
@@ -1105,15 +1118,15 @@ fn test_a_retried_job_wakes_the_worker() -> ! {
     }
   })
   w.drain()
-  assert_eq(state(s, id), "dead")
+  assert_eq(state(s, id), queue.Dead)
   let r = w.poll_every(60_000).start()
   time.sleep(50)
   queue.retry(s, id)
   let until = time.now_ms() + 5000
-  while state(s, id) == "ready" and time.now_ms() < until {
+  while state(s, id) == queue.Ready and time.now_ms() < until {
     time.sleep(5)
   }
-  assert_eq(state(s, id) != "ready", true)
+  assert_eq(state(s, id) != queue.Ready, true)
   r.stop()
 }
 
@@ -1135,13 +1148,13 @@ fn test_a_paused_queue_in_a_running_worker() -> ! {
   let id = queue.push(s, queue.job("ok", ""))
   let r = queue.worker(s).handle("ok", ok_job).poll_every(20).start()
   time.sleep(100)
-  assert_eq(state(s, id), "ready")
+  assert_eq(state(s, id), queue.Ready)
   queue.resume(s, "default")
   let until = time.now_ms() + 5000
-  while state(s, id) != "done" and time.now_ms() < until {
+  while state(s, id) != queue.Done and time.now_ms() < until {
     time.sleep(5)
   }
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
   r.stop()
 }
 
@@ -1149,7 +1162,7 @@ fn test_a_limit_on_another_kind() -> ! {
   let s = queue.memory()
   let id = queue.push(s, queue.job("ok", ""))
   queue.worker(s).handle("ok", ok_job).limit("other", 1, 1000).drain()
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
 }
 
 fn test_an_empty_chain_meta() -> ! {
@@ -1161,8 +1174,8 @@ fn test_an_empty_chain_meta() -> ! {
   bad.meta["chain"] = "[\"not a job\"]"
   let id2 = queue.push(s, bad)
   queue.worker(s).handle("ok", ok_job).drain()
-  assert_eq(state(s, id), "done")
-  assert_eq(state(s, id2), "done")
+  assert_eq(state(s, id), queue.Done)
+  assert_eq(state(s, id2), queue.Done)
 }
 
 fn test_batches_that_went_wrong() -> ! {
@@ -1175,7 +1188,7 @@ fn test_batches_that_went_wrong() -> ! {
   j.meta["batch"] = "forgotten"
   let id = queue.push(s, j)
   w.drain()
-  assert_eq(state(s, id), "done")
+  assert_eq(state(s, id), queue.Done)
 
   // Unreadable numbers.
   let set = c.set
@@ -1198,7 +1211,7 @@ fn test_batches_that_went_wrong() -> ! {
   k.meta["batch"] = "x"
   let kid = queue.push(bare, k)
   queue.worker(bare).handle("ok", ok_job).drain()
-  assert_eq(state(bare, kid), "done")
+  assert_eq(state(bare, kid), queue.Done)
 }
 
 fn test_a_query_with_escapes() -> ! {
@@ -1221,28 +1234,21 @@ fn broken(what: String) -> queue.Store {
     s.find = fn(id: Int) -> queue.Stored?! {
       match find(id)? {
         some(st) -> st
-        none -> queue.Stored(id, "x", "x", "", "ready", 0, 1, "", "", "", 0, {})
+        none -> queue.Stored(id, "x", "x", "", queue.Ready, 0, 1, "", "", "", 0, {})
       }
     }
   } else if what == "keep_deleted" {
     // Says a waiting job was deleted, and keeps it.
-    s.change = fn(id: Int, how: String) -> Bool! {
-      if how == "delete" {
+    s.change = fn(id: Int, how: queue.Change) -> Bool! {
+      if how == queue.Delete {
         match find(id)? {
           some(st) -> {
-            if st.state == "ready" {
+            if st.state == queue.Ready {
               return true
             }
           }
           none -> {}
         }
-      }
-      change(id, how)
-    }
-  } else if what == "accept_any" {
-    s.change = fn(id: Int, how: String) -> Bool! {
-      if how == "archive" {
-        return false
       }
       change(id, how)
     }
@@ -1276,6 +1282,5 @@ fn test_check_store_finds_mistakes() -> ! {
   assert_eq(store_error(broken("find_everything")), "queue store check: a job that doesn't exist was found")
   assert_eq(store_error(broken("payload")), "queue store check: its payload: got changed, expected héllo, Montréal")
   assert_eq(store_error(broken("keep_deleted")), "queue store check: a deleted job was still found")
-  assert_eq(store_error(broken("accept_any")), "queue store check: an unknown change: got ok, expected queue: a job can be retried, cancelled or deleted, not archive")
   assert_eq(store_error(broken("keep_pruned")), "queue store check: a pruned job was still found")
 }

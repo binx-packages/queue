@@ -309,13 +309,13 @@ queue.worker(jobs)
   })
   .around_kind("charge", needs_open_store)        // only for one kind
   .on_event(fn(e: queue.Event) {
-    if e.what == "dead" {
+    if e.what == queue.JobDead {
       alert("{e.job.kind} {e.job.id} died: {e.error}")
     }
   })
 ```
 
-`around` runs code before and after every job, and can skip it by not calling `next`. `on_event` hears every attempt's end: `done`, `failed`, `dead`, `cancelled`, `released`, `snoozed` or `skipped`, with how long it ran.
+`around` runs code before and after every job, and can skip it by not calling `next`. `on_event` hears every attempt's end, with how long it ran: `e.what` is `queue.JobDone`, `JobFailed` (tried again later), `JobDead`, `JobCancelled`, `JobReleased`, `JobSnoozed` or `JobSkipped`, and `e.what.text()` gives `"done"`, `"failed"`...
 
 
 ## Results and progress
@@ -328,20 +328,20 @@ fn make_report(j: queue.Job) -> ! {
 }
 ```
 
-`queue.find(jobs, id)?` gives the job with its `state`, `attempt`, `last_error`, `progress` and `result`.
+`queue.find(jobs, id)?` gives the job with its `state` (`queue.Ready`, `InProgress`, `Done`, `Dead` or `Cancelled`), `attempt`, `last_error`, `progress` and `result`.
 
 
 ## Managing jobs
 
 ```binx
 queue.find(jobs, 42)?                       // one job, in any state (none if it's gone)
-queue.list(jobs, "ready", "emails", 50)?     // by state and queue ("" for all), oldest first
+queue.list(jobs, queue.Ready, "emails", 50)?  // by state (none for all) and queue ("" for all), oldest first
 queue.dead(jobs, 50)?                       // the dead ones
 queue.retry(jobs, 42)?                      // a dead or cancelled job, from its first try
 queue.retry_all(jobs, "emails")?            // every dead job of a queue
 queue.cancel(jobs, 42)?                     // a job that waits
 queue.delete(jobs, 42)?                     // a job that isn't running
-queue.clear(jobs, "emails", "dead")?        // a queue's jobs in a state
+queue.clear(jobs, "emails", queue.Dead)?      // a queue's jobs in a state (none for all but the running)
 queue.counts(jobs)?                         // {"default/ready": 12, "emails/dead": 1}
 queue.size(jobs, "emails")?                 // jobs waiting in a queue
 queue.pause(jobs, "emails")?                // workers stop taking its jobs
@@ -442,7 +442,7 @@ fn test_an_order_sends_a_receipt() -> ! {
 
   queue.worker(jobs).handle("send_receipt", send_receipt).drain()?
   let sent = queue.find(jobs, pushed[0].id)? ?? panic("the job is gone")
-  assert_eq(sent.state, "done")
+  assert_eq(sent.state, queue.Done)
 }
 ```
 

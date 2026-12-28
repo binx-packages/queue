@@ -73,7 +73,7 @@ fn test_payloads_are_sealed_and_opened() -> ! {
 
   // Read through the key: as pushed.
   assert_eq(raw_of(s, id)?.payload, "card 4111 1111 1111 1111")
-  assert_eq(queue.list(s, "ready", "", 10)?[0].payload, "card 4111 1111 1111 1111")
+  assert_eq(queue.list(s, queue.Ready, "", 10)?[0].payload, "card 4111 1111 1111 1111")
 
   // Sealed twice, the same text gives different bytes (a nonce each time).
   let id2 = queue.push(s, queue.job("charge", "card 4111 1111 1111 1111"))
@@ -89,7 +89,7 @@ fn test_a_worker_gets_the_payload_and_saves_a_sealed_result() -> ! {
   })
   let id = queue.push(s, queue.job("charge", "order 42"))
   w.drain()
-  assert_eq(raw_of(s, id)?.state, "done")
+  assert_eq(raw_of(s, id)?.state, queue.Done)
   assert_eq(raw_of(s, id)?.result, "receipt for order 42")
   assert_eq(raw_of(raw, id)?.result.starts_with("enc1:"), true)
 }
@@ -146,7 +146,7 @@ fn test_another_key_or_a_change_doesnt_open() -> ! {
 
   let other = raw.encrypted(key_of(6))?
   assert_eq(opens(queue.find(other, id)), "queue: a payload that doesn't open with this key (another key, or changed)")
-  match queue.list(other, "", "", 10) {
+  match queue.list(other, none, "", 10) {
     ok(_) -> panic("listed with another key")
     err(e) -> assert_eq(e.message.contains("doesn't open"), true)
   }

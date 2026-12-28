@@ -82,12 +82,12 @@ fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
   time.sleep(100)
   let id = queue.push(s, queue.job("ok", "").on_queue("woken"))?
   let until = time.now_ms() + 5_000
-  var st = "ready"
-  while st != "done" and time.now_ms() < until {
+  var st = queue.Ready
+  while st != queue.Done and time.now_ms() < until {
     time.sleep(10)
     st = (queue.find(s, id)? ?? panic("gone")).state
   }
-  assert_eq(st, "done")
+  assert_eq(st, queue.Done)
 
   // Retried after it died: woken again.
   let dead = queue.push(s, queue.job("missing kind", "").on_queue("woken").tries(1))?

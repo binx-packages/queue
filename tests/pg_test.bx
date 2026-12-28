@@ -59,7 +59,7 @@ fn test_jobs_from_the_first_version() -> ! {
   let db = fresh("v1_rows")
   db.exec("insert into binx_jobs (kind, payload, options) values ('old', 'x', '')", [])
   let s = queue.postgres(db)
-  let found = queue.list(s, "ready", "", 10)
+  let found = queue.list(s, queue.Ready, "", 10)
   assert_eq(found.len(), 1)
   assert_eq(found[0].kind, "old")
   assert_eq(queue.schema().contains("binx_queue_kv"), true)
@@ -79,12 +79,12 @@ fn test_a_postgres_worker() -> ! {
   let id = queue.push(s, queue.job("pg_ok", "").on_queue("pg-worker"))
   let r = queue.worker(s).handle("pg_ok", fn(_j: queue.Job) -> ! {}).serve("pg-worker", 2).start()
   let until = time.now_ms() + 5000
-  var st = "ready"
-  while st != "done" and time.now_ms() < until {
+  var st = queue.Ready
+  while st != queue.Done and time.now_ms() < until {
     time.sleep(10)
     st = (queue.find(s, id)? ?? panic("gone")).state
   }
-  assert_eq(st, "done")
+  assert_eq(st, queue.Done)
   r.stop()
   let close = s.close
   close()
@@ -151,12 +151,12 @@ fn test_a_worker_that_loses_its_table() -> ! {
   queue.install(db)?
   let id = queue.push(s, queue.job("ok", "back"))?
   let until = time.now_ms() + 10_000
-  var st = "ready"
-  while st != "done" and time.now_ms() < until {
+  var st = queue.Ready
+  while st != queue.Done and time.now_ms() < until {
     time.sleep(20)
     st = (queue.find(s, id)? ?? panic("gone")).state
   }
-  assert_eq(st, "done")
+  assert_eq(st, queue.Done)
   w.stop()
   let close = s.close
   close()

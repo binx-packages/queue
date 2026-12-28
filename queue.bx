@@ -285,13 +285,12 @@ fn first_run(j: Job, now: Int) -> Int {
     finish    records how an attempt ended (only for a running job)
     touch     records a running job's progress
     find      one job, in any state
-    list      jobs in a state ("" for all), of a queue ("" for all),
+    list      jobs in a state (none for all), of a queue ("" for all),
               oldest first, at most n
-    change    "retry" (a dead or cancelled job, from its first try),
-              "cancel" (a job that waits) or "delete" (one that isn't
-              running): whether it applied
-    clear     removes the jobs of a queue ("" for all) in a state ("" for
-              every state but running), giving how many
+    change    retries, cancels or deletes a job (see Change): whether it
+              applied
+    clear     removes the jobs of a queue ("" for all) in a state (none
+              for every state but InProgress), giving how many
     counts    how many jobs per queue and state ("emails/ready" -> 3)
     rescue    running jobs whose worker stopped answering (past their time
               limit and `grace` ms more): back to ready, or dead after
@@ -312,9 +311,9 @@ type Store {
   finish: fn(Job, Finish) -> !
   touch: fn(Int, String) -> !
   find: fn(Int) -> Stored?!
-  list: fn(String, String, Int) -> List[Stored]!
-  change: fn(Int, String) -> Bool!
-  clear: fn(String, String) -> Int!
+  list: fn(State?, String, Int) -> List[Stored]!
+  change: fn(Int, Change) -> Bool!
+  clear: fn(String, State?) -> Int!
   counts: fn() -> Map[String, Int]!
   rescue: fn(Int) -> Int!
   prune: fn(Int) -> Int!
@@ -383,7 +382,7 @@ type Store {
       }
     }
 
-    s.list = fn(state: String, name: String, n: Int) -> List[Stored]! {
+    s.list = fn(state: State?, name: String, n: Int) -> List[Stored]! {
       var opened: List[Stored] = []
       for st in list(state, name, n)? {
         opened.push(unseal_stored(key, st)?)
@@ -431,21 +430,59 @@ type Wake {
 /*
   How an attempt ended, for the store to record:
 
-    state        "done", "ready" (tried again later), "dead" or "cancelled"
+    state        Done, Ready (tried again later), Dead or Cancelled
     error        the failure's message ("" when done)
-    retry_in_ms  when "ready": how long to wait
+    retry_in_ms  when Ready: how long to wait
     counted      false when the attempt shouldn't count (snoozed, held by
                  a limit or a sequence): the store takes it back
     errors       the job's real errors so far (for max_errors)
     result       what the handler left with queue.result(...)
 */
 type Finish {
-  state: String
+  state: State
   error: String
   retry_in_ms: Int
   counted: Bool
   errors: Int
   result: String
+}
+
+// Where a job is.
+enum State {
+  // It waits for its turn, or for its next try.
+  Ready = "ready"
+  // A worker is running it.
+  InProgress = "running"
+  Done = "done"
+  // It failed every try.
+  Dead = "dead"
+  Cancelled = "cancelled"
+}
+
+// What can be done to a job (`queue.retry`, `cancel` and `delete` ask the
+// store for it).
+enum Change {
+  // Runs a dead or cancelled job again, from its first try.
+  Retry = "retry"
+  // Cancels a job that waits.
+  Cancel = "cancel"
+  // Deletes a job that isn't running.
+  Delete = "delete"
+}
+
+// A state as the stores' SQL takes it: "" for all.
+private fn state_text(s: State?) -> String {
+  match s {
+    some(x) -> x.text()
+    none -> ""
+  }
+}
+
+// A state read from a store's row or from a request.
+private fn state_from(text: String) -> State! {
+  State.from(text) catch {
+    return Invalid("queue: a job is ready, running, done, dead or cancelled, not {text}")
+  }
 }
 
 // A job as a store keeps it.
@@ -454,7 +491,7 @@ type Stored {
   queue: String
   kind: String
   payload: String
-  state: String          // ready, running, done, dead, cancelled
+  state: State
   attempt: Int
   max_attempts: Int
   last_error: String
@@ -585,14 +622,9 @@ fn memory() -> Store {
     fn(j: Job, f: Finish) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.finish(j, f) }) },
     fn(id: Int, progress: String) -> ! { mem_do(box, fn(m: Mem) -> Mem { m.touch(id, progress) }) },
     fn(id: Int) -> Stored?! { ask_found(box, fn(m: Mem, r: Channel[StoredReply]) -> Mem { m.find(id, r) }) },
-    fn(state: String, name: String, n: Int) -> List[Stored]! { ask_stored(box, fn(m: Mem, r: Channel[List[Stored]]) -> Mem { m.list(state, name, n, r) }) },
-    fn(id: Int, what: String) -> Bool! {
-      if not listed(["retry", "cancel", "delete"], what) {
-        return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
-      }
-      ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.change(id, what, r) })
-    },
-    fn(name: String, state: String) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.clear(name, state, r) }) },
+    fn(state: State?, name: String, n: Int) -> List[Stored]! { ask_stored(box, fn(m: Mem, r: Channel[List[Stored]]) -> Mem { m.list(state, name, n, r) }) },
+    fn(id: Int, what: Change) -> Bool! { ask_bool(box, fn(m: Mem, r: Channel[Bool]) -> Mem { m.change(id, what, r) }) },
+    fn(name: String, state: State?) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.clear(name, state, r) }) },
     fn() -> Map[String, Int]! { ask_counts(box, fn(m: Mem, r: Channel[Map[String, Int]]) -> Mem { m.counts(r) }) },
     fn(grace: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.rescue(grace, r) }) },
     fn(ms: Int) -> Int! { ask_int(box, fn(m: Mem, r: Channel[Int]) -> Mem { m.prune(ms, r) }) },
@@ -687,7 +719,7 @@ private fn ask_counts(box: Channel[fn(Mem) -> Mem], f: fn(Mem, Channel[Map[Strin
 // A job in memory, with what the store knows about it.
 type Rec {
   job: Job
-  state: String
+  state: State
   run_at: Int
   inserted: Int
   started: Int
@@ -741,7 +773,7 @@ type Mem {
       x.id = m.next_id
       x.attempt = 0
       m.next_id += 1
-      m.jobs[x.id] = Rec(x, "ready", first_run(j, now), now, 0, 0, "", "", "")
+      m.jobs[x.id] = Rec(x, Ready, first_run(j, now), now, 0, 0, "", "", "")
       match j.unique_key {
         some(k) -> m.ids_by_key[k] = x.id
         none -> {}
@@ -774,12 +806,12 @@ type Mem {
           return none
         }
         if rec.job.unique_until_start {
-          if rec.state == "ready" {
+          if rec.state == Ready {
             return id
           }
           return none
         }
-        if rec.state == "dead" or rec.state == "cancelled" {
+        if rec.state == Dead or rec.state == Cancelled {
           return none
         }
         id
@@ -792,7 +824,7 @@ type Mem {
     let now = time.now().unix_ms()
     var due: List[Rec] = []
     for rec in m.jobs.values() {
-      if rec.state == "ready" and rec.job.queue == name and rec.run_at <= now {
+      if rec.state == Ready and rec.job.queue == name and rec.run_at <= now {
         due.push(rec)
       }
     }
@@ -803,7 +835,7 @@ type Mem {
         break
       }
       var x = rec
-      x.state = "running"
+      x.state = InProgress
       x.started = now
       x.job.attempt += 1
       m.jobs[x.job.id] = x
@@ -818,7 +850,7 @@ type Mem {
     match m.jobs[j.id] {
       none -> {}
       some(rec) -> {
-        if rec.state != "running" {
+        if rec.state != InProgress {
           return m
         }
         var x = rec
@@ -831,7 +863,7 @@ type Mem {
         if not f.counted {
           x.job.attempt -= 1
         }
-        if f.state == "ready" {
+        if f.state == Ready {
           x.run_at = now + f.retry_in_ms
         } else {
           x.finished = now
@@ -863,10 +895,11 @@ type Mem {
     self
   }
 
-  fn list(self, state: String, name: String, n: Int, r: Channel[List[Stored]]) -> Mem {
+  fn list(self, state: State?, name: String, n: Int, r: Channel[List[Stored]]) -> Mem {
+    let wanted = state_text(state)
     var picked: List[Rec] = []
     for rec in self.jobs.values() {
-      if (state == "" or rec.state == state) and (name == "" or rec.job.queue == name) {
+      if (wanted == "" or rec.state.text() == wanted) and (name == "" or rec.job.queue == name) {
         picked.push(rec)
       }
     }
@@ -881,14 +914,14 @@ type Mem {
     self
   }
 
-  fn change(self, id: Int, what: String, r: Channel[Bool]) -> Mem {
+  fn change(self, id: Int, what: Change, r: Channel[Bool]) -> Mem {
     var m = self
     match m.jobs[id] {
       none -> r.send(false)
       some(rec) -> {
         var x = rec
-        if what == "retry" and (rec.state == "dead" or rec.state == "cancelled") {
-          x.state = "ready"
+        if what == Retry and (rec.state == Dead or rec.state == Cancelled) {
+          x.state = Ready
           x.job.attempt = 0
           x.run_at = time.now().unix_ms()
           x.finished = 0
@@ -899,12 +932,12 @@ type Mem {
             }
           }
           r.send(true)
-        } else if what == "cancel" and rec.state == "ready" {
-          x.state = "cancelled"
+        } else if what == Cancel and rec.state == Ready {
+          x.state = Cancelled
           x.finished = time.now().unix_ms()
           m.jobs[id] = x
           r.send(true)
-        } else if what == "delete" and rec.state != "running" {
+        } else if what == Delete and rec.state != InProgress {
           m.jobs.remove(id)
           r.send(true)
         } else {
@@ -915,12 +948,15 @@ type Mem {
     m
   }
 
-  fn clear(self, name: String, state: String, r: Channel[Int]) -> Mem {
+  fn clear(self, name: String, state: State?, r: Channel[Int]) -> Mem {
     var m = self
     var gone = 0
     for id in m.jobs.keys() {
       let rec = m.jobs[id] ?? panic("queue: unreachable")
-      let state_ok = if state == "" { rec.state != "running" } else { rec.state == state }
+      let state_ok = match state {
+        some(x) -> rec.state == x
+        none -> rec.state != InProgress
+      }
       if state_ok and (name == "" or rec.job.queue == name) {
         m.jobs.remove(id)
         gone += 1
@@ -946,14 +982,14 @@ type Mem {
     var n = 0
     for id in m.jobs.keys() {
       let rec = m.jobs[id] ?? panic("queue: unreachable")
-      if rec.state == "running" and rec.started < now - rec.job.timeout_ms - grace {
+      if rec.state == InProgress and rec.started < now - rec.job.timeout_ms - grace {
         var x = rec
         x.last_error = "its worker stopped while running it"
         if x.job.attempt >= x.job.max_attempts {
-          x.state = "dead"
+          x.state = Dead
           x.finished = now
         } else {
-          x.state = "ready"
+          x.state = Ready
           x.run_at = now
         }
         m.jobs[id] = x
@@ -970,7 +1006,7 @@ type Mem {
     var n = 0
     for id in m.jobs.keys() {
       let rec = m.jobs[id] ?? panic("queue: unreachable")
-      if (rec.state == "done" or rec.state == "cancelled") and rec.finished < now - ms {
+      if (rec.state == Done or rec.state == Cancelled) and rec.finished < now - ms {
         m.jobs.remove(id)
         n += 1
       }
@@ -1310,9 +1346,9 @@ private fn pg_job(r: postgres.Row) -> Job {
   with_options(j, r.string("options") ?? "")
 }
 
-private fn pg_stored(r: postgres.Row) -> Stored {
+private fn pg_stored(r: postgres.Row) -> Stored! {
   let j = pg_job(r)
-  Stored(j.id, j.queue, j.kind, j.payload, r.string("state") ?? "", j.attempt, j.max_attempts,
+  Stored(j.id, j.queue, j.kind, j.payload, state_from(r.string("state") ?? "")?, j.attempt, j.max_attempts,
     r.string("last_error") ?? "", r.string("result") ?? "", r.string("progress") ?? "",
     r.int("run_at_ms") ?? 0, j.meta)
 }
@@ -1435,32 +1471,32 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
       if rows.len() == 0 {
         return none
       }
-      pg_stored(rows[0])
+      pg_stored(rows[0])?
     },
-    fn(state: String, name: String, n: Int) -> List[Stored]! {
+    fn(state: State?, name: String, n: Int) -> List[Stored]! {
       let rows = db.query(
         """
         select {COLUMNS} from binx_jobs
         where ($1 = '' or state = $1) and ($2 = '' or queue = $2)
         order by id limit $3::int
         """,
-        [state, name, "{n}"],
+        [state_text(state), name, "{n}"],
       )?
       var out: List[Stored] = []
       for r in rows {
-        out.push(pg_stored(r))
+        out.push(pg_stored(r)?)
       }
       out
     },
-    fn(id: Int, what: String) -> Bool! { pg_change(db, id, what) },
-    fn(name: String, state: String) -> Int! {
+    fn(id: Int, what: Change) -> Bool! { pg_change(db, id, what) },
+    fn(name: String, state: State?) -> Int! {
       db.exec(
         """
         delete from binx_jobs
         where ($1 = '' or queue = $1)
           and (case when $2 = '' then state <> 'running' else state = $2 end)
         """,
-        [name, state],
+        [name, state_text(state)],
       )
     },
     fn() -> Map[String, Int]! {
@@ -1608,12 +1644,12 @@ private fn pg_finish(db: postgres.Conn, j: Job, f: Finish) -> ! {
       unique_hold = case when $2 in ('dead', 'cancelled') then null else unique_hold end
     where id = $1::bigint and state = 'running'
     """,
-    ["{j.id}", f.state, f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}"],
+    ["{j.id}", f.state.text(), f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}"],
   )?
 }
 
-private fn pg_change(db: postgres.Conn, id: Int, what: String) -> Bool! {
-  if what == "retry" {
+private fn pg_change(db: postgres.Conn, id: Int, what: Change) -> Bool! {
+  if what == Retry {
     let rows = db.query(
       """
       update binx_jobs set state = 'ready', attempt = 0, run_at = now(), finished_at = null,
@@ -1631,18 +1667,14 @@ private fn pg_change(db: postgres.Conn, id: Int, what: String) -> Bool! {
     let _ = db.exec("select pg_notify('binx_jobs', $1)", [rows[0].string("queue") ?? "default"])?
     return true
   }
-  if what == "cancel" {
+  if what == Cancel {
     let n = db.exec(
       "update binx_jobs set state = 'cancelled', finished_at = now(), unique_hold = null where id = $1::bigint and state = 'ready'",
       ["{id}"],
     )?
     return n > 0
   }
-  if what == "delete" {
-    let n = db.exec("delete from binx_jobs where id = $1::bigint and state <> 'running'", ["{id}"])?
-    return n > 0
-  }
-  Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+  db.exec("delete from binx_jobs where id = $1::bigint and state <> 'running'", ["{id}"])? > 0
 }
 
 // ================================================================ the SQLite store
@@ -1766,9 +1798,9 @@ private fn sq_job(r: sqlite.Row) -> Job {
   with_options(j, r.string("options") ?? "")
 }
 
-private fn sq_stored(r: sqlite.Row) -> Stored {
+private fn sq_stored(r: sqlite.Row) -> Stored! {
   let j = sq_job(r)
-  Stored(j.id, j.queue, j.kind, j.payload, r.string("state") ?? "", j.attempt, j.max_attempts,
+  Stored(j.id, j.queue, j.kind, j.payload, state_from(r.string("state") ?? "")?, j.attempt, j.max_attempts,
     r.string("last_error") ?? "", r.string("result") ?? "", r.string("progress") ?? "",
     r.int("run_at_ms") ?? 0, j.meta)
 }
@@ -1910,32 +1942,32 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
       if rows.len() == 0 {
         return none
       }
-      sq_stored(rows[0])
+      sq_stored(rows[0])?
     },
-    fn(state: String, name: String, n: Int) -> List[Stored]! {
+    fn(state: State?, name: String, n: Int) -> List[Stored]! {
       let rows = db.query_with(
         """
         select {SQ_COLUMNS} from binx_jobs
         where (?1 = '' or state = ?1) and (?2 = '' or queue = ?2)
         order by id limit ?3
         """,
-        [text_value(state), text_value(name), int_value(n)],
+        [text_value(state_text(state)), text_value(name), int_value(n)],
       )?
       var out: List[Stored] = []
       for r in rows {
-        out.push(sq_stored(r))
+        out.push(sq_stored(r)?)
       }
       out
     },
-    fn(id: Int, what: String) -> Bool! { sq_change(db, hub, id, what) },
-    fn(name: String, state: String) -> Int! {
+    fn(id: Int, what: Change) -> Bool! { sq_change(db, hub, id, what) },
+    fn(name: String, state: State?) -> Int! {
       db.exec(
         """
         delete from binx_jobs
         where (?1 = '' or queue = ?1)
           and (case when ?2 = '' then state <> 'running' else state = ?2 end)
         """,
-        [name, state],
+        [name, state_text(state)],
       )
     },
     fn() -> Map[String, Int]! {
@@ -2090,14 +2122,14 @@ private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
       unique_hold = case when ?2 in ('dead', 'cancelled') then null else unique_hold end
     where id = ?1 and state = 'running'
     """,
-    [int_value(j.id), text_value(f.state), text_value(f.error), text_value(f.result),
+    [int_value(j.id), text_value(f.state.text()), text_value(f.error), text_value(f.result),
       text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms)],
   )?
 }
 
-private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: String) -> Bool! {
+private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: Change) -> Bool! {
   let now = time.now().unix_ms()
-  if what == "retry" {
+  if what == Retry {
     let rows = db.query_with(
       """
       update binx_jobs set state = 'ready', attempt = 0, run_at = ?2, finished_at = null,
@@ -2115,18 +2147,14 @@ private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: Strin
     hub.send(Tell(rows[0].string("queue") ?? "default"))
     return true
   }
-  if what == "cancel" {
+  if what == Cancel {
     let n = db.exec_with(
       "update binx_jobs set state = 'cancelled', finished_at = ?2, unique_hold = null where id = ?1 and state = 'ready'",
       [int_value(id), int_value(now)],
     )?
     return n > 0
   }
-  if what == "delete" {
-    let n = db.exec_with("delete from binx_jobs where id = ?1 and state <> 'running'", [int_value(id)])?
-    return n > 0
-  }
-  Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+  db.exec_with("delete from binx_jobs where id = ?1 and state <> 'running'", [int_value(id)])? > 0
 }
 
 // ---------------------------------------------------------------- waking workers in this program
@@ -2238,29 +2266,29 @@ fn find(s: Store, id: Int) -> Stored?! {
   find(id)
 }
 
-// Jobs in a state ("ready", "running", "done", "dead", "cancelled", or ""
-// for all), of a queue ("" for all), oldest first, at most `n`.
-fn list(s: Store, state: String, queue_name: String, n: Int) -> List[Stored]! {
+// Jobs in a state (none for all), of a queue ("" for all), oldest first, at
+// most `n`: `queue.list(store, queue.Dead, "emails", 50)`.
+fn list(s: Store, state: State?, queue_name: String, n: Int) -> List[Stored]! {
   let list = s.list
   list(state, queue_name, n)
 }
 
 // The jobs that failed every try, oldest first, at most `n`.
 fn dead(s: Store, n: Int) -> List[Stored]! {
-  list(s, "dead", "", n)
+  list(s, Dead, "", n)
 }
 
 // Runs a dead or cancelled job again, from its first try: whether it was
 // one.
 fn retry(s: Store, id: Int) -> Bool! {
   let change = s.change
-  change(id, "retry")
+  change(id, Retry)
 }
 
 // Retries every dead job of a queue ("" for all): how many.
 fn retry_all(s: Store, queue_name: String) -> Int! {
   var n = 0
-  for st in list(s, "dead", queue_name, 1_000_000)? {
+  for st in list(s, Dead, queue_name, 1_000_000)? {
     if retry(s, st.id)? {
       n += 1
     }
@@ -2273,7 +2301,7 @@ fn retry_all(s: Store, queue_name: String) -> Int! {
 fn cancel(s: Store, id: Int) -> Bool! {
   let found = find(s, id)?
   let change = s.change
-  let done = change(id, "cancel")?
+  let done = change(id, Cancel)?
   if done {
     match found {
       some(st) -> sequence_moves_on(s, st.meta)
@@ -2287,11 +2315,11 @@ fn cancel(s: Store, id: Int) -> Bool! {
 fn delete(s: Store, id: Int) -> Bool! {
   let found = find(s, id)?
   let change = s.change
-  let done = change(id, "delete")?
+  let done = change(id, Delete)?
   if done {
     match found {
       some(st) -> {
-        if st.state == "ready" {
+        if st.state == Ready {
           sequence_moves_on(s, st.meta)
         }
       }
@@ -2301,10 +2329,10 @@ fn delete(s: Store, id: Int) -> Bool! {
   done
 }
 
-// Removes a queue's jobs ("" for every queue) in a state ("" for every
-// state but running): how many. `queue.clear(store, "emails", "dead")`
-// empties the dead jobs of "emails".
-fn clear(s: Store, queue_name: String, state: String) -> Int! {
+// Removes a queue's jobs ("" for every queue) in a state (none for every
+// state but InProgress): how many. `queue.clear(store, "emails",
+// queue.Dead)` empties the dead jobs of "emails".
+fn clear(s: Store, queue_name: String, state: State?) -> Int! {
   let clear = s.clear
   clear(queue_name, state)
 }
@@ -2973,15 +3001,29 @@ type Limit {
   per_ms: Int
 }
 
+// What happened to a job.
+enum EventKind {
+  JobDone = "done"
+  // It will be tried again later.
+  JobFailed = "failed"
+  // It failed its last try.
+  JobDead = "dead"
+  JobCancelled = "cancelled"
+  // Its handler gave it back, to run again later.
+  JobReleased = "released"
+  // It waits, and the attempt doesn't count.
+  JobSnoozed = "snoozed"
+  // It didn't run: its batch was cancelled, or its group was taken by
+  // another job.
+  JobSkipped = "skipped"
+}
+
 /*
   Something that happened to a job, for `on_event`: metrics, logs, alerts.
-
-    what   "done", "failed" (tried again later), "dead", "cancelled",
-           "released", "snoozed" or "skipped"
-    ms     how long the attempt ran
+  `ms` is how long the attempt ran.
 */
 type Event {
-  what: String
+  what: EventKind
   job: Job
   error: String
   ms: Int
@@ -3656,22 +3698,22 @@ private fn outcome_of(e: Error) -> Outcome {
 private fn finish_of(w: Worker, j: Job, o: Outcome) -> Finish {
   let errors = j.exceptions
   if o.how == "ok" or o.how == "skip" {
-    return Finish("done", "", 0, true, errors, o.result)
+    return Finish(Done, "", 0, true, errors, o.result)
   }
   if o.how == "cancel" {
-    return Finish("cancelled", o.message, 0, true, errors, "")
+    return Finish(Cancelled, o.message, 0, true, errors, "")
   }
   if o.how == "dead" {
-    return Finish("dead", o.message, 0, true, errors + 1, "")
+    return Finish(Dead, o.message, 0, true, errors + 1, "")
   }
   if o.how == "snooze" {
-    return Finish("ready", o.message, o.ms, false, errors, "")
+    return Finish(Ready, o.message, o.ms, false, errors, "")
   }
   if o.how == "release" {
     if j.attempt >= j.max_attempts {
-      return Finish("dead", "released after its last try", 0, true, errors, "")
+      return Finish(Dead, "released after its last try", 0, true, errors, "")
     }
-    return Finish("ready", o.message, o.ms, true, errors, "")
+    return Finish(Ready, o.message, o.ms, true, errors, "")
   }
 
   // A real failure.
@@ -3681,9 +3723,9 @@ private fn finish_of(w: Worker, j: Job, o: Outcome) -> Finish {
   let too_many_errors = j.max_exceptions > 0 and more >= j.max_exceptions
   let too_late = j.retry_until_ms > 0 and now >= j.retry_until_ms
   if out_of_tries or too_many_errors or too_late {
-    return Finish("dead", o.message, 0, true, more, "")
+    return Finish(Dead, o.message, 0, true, more, "")
   }
-  Finish("ready", o.message, wait_before(j), true, more, "")
+  Finish(Ready, o.message, wait_before(j), true, more, "")
 }
 
 // How long to wait before the next try: the job's own backoff, or 15 s
@@ -3701,20 +3743,22 @@ fn wait_before(j: Job) -> Int {
   ms + ms / 10 * spread / 65535
 }
 
-private fn event_of(o: Outcome, f: Finish) -> String {
+private fn event_of(o: Outcome, f: Finish) -> EventKind {
   if o.how == "skip" {
-    return "skipped"
+    return JobSkipped
   }
   if o.how == "snooze" {
-    return "snoozed"
+    return JobSnoozed
   }
-  if o.how == "release" and f.state == "ready" {
-    return "released"
+  if o.how == "release" and f.state == Ready {
+    return JobReleased
   }
-  if f.state == "ready" {
-    return "failed"
+  match f.state {
+    Ready -> JobFailed
+    Done -> JobDone
+    Dead -> JobDead
+    _ -> JobCancelled
   }
-  f.state
 }
 
 // What follows an attempt: failures counted for `throttle_errors`, and
@@ -3733,11 +3777,11 @@ private fn after_finish(w: Worker, j: Job, f: Finish, o: Outcome) {
       }
     }
   }
-  if f.state == "ready" {
+  if f.state == Ready {
     return
   }
 
-  follow_up(w.store, j, f.state == "done") catch e {
+  follow_up(w.store, j, f.state == Done) catch e {
     print("queue: job {j.id} ended, but what follows it couldn't be pushed: {e.message}")
   }
 }
@@ -3969,7 +4013,7 @@ fn fake() -> Store {
 // The jobs of `kind` pushed to `s` that haven't run yet, oldest first.
 fn pushed(s: Store, kind: String) -> List[Stored]! {
   var out: List[Stored] = []
-  for st in list(s, "ready", "", 1_000_000)? {
+  for st in list(s, Ready, "", 1_000_000)? {
     if st.kind == kind {
       out.push(st)
     }
@@ -4013,14 +4057,14 @@ private fn board(s: Store, prefix: String, r: http.Request) -> http.Response! {
   let path = if r.path.starts_with(prefix) { r.path.slice(prefix.len(), r.path.len()) } else { r.path }
 
   if r.method == "GET" and (path == "" or path == "/") {
-    return http.html(page(s, prefix, r.query("state").text() ?? "dead", r.query("queue").text() ?? "")?)
+    return http.html(page(s, prefix, asked_state(r, Dead)?, r.query("queue").text() ?? "")?)
   }
   if r.method == "GET" and path == "/api/counts" {
     return json_response(json.encode(counts(s)?))
   }
   if r.method == "GET" and path == "/api/jobs" {
     let n = r.query("n").int() ?? 50
-    return json_response(json.encode(list(s, r.query("state").text() ?? "", r.query("queue").text() ?? "", n)?))
+    return json_response(json.encode(list(s, asked_state(r, none)?, r.query("queue").text() ?? "", n)?))
   }
   if r.method == "POST" {
     if (r.header("x-binx-queue") ?? "") != "1" {
@@ -4053,6 +4097,15 @@ private fn board(s: Store, prefix: String, r: http.Request) -> http.Response! {
   NotFound("queue: nothing at {r.path}")
 }
 
+// The state a request asks for (`?state=dead`; `?state=` is all), or
+// `other`.
+private fn asked_state(r: http.Request, other: State?) -> State?! {
+  match r.query("state").text() {
+    some(text) -> if text == "" { none } else { state_from(text)? }
+    none -> other
+  }
+}
+
 private fn json_response(body: String) -> http.Response {
   http.Response(code: 200, content_type: "application/json", body: body, headers: [])
 }
@@ -4070,7 +4123,7 @@ private fn in_script(text: String) -> String {
   json.encode(text).replace("<", "\\u003c")
 }
 
-private fn page(s: Store, prefix: String, state: String, queue_name: String) -> String! {
+private fn page(s: Store, prefix: String, state: State?, queue_name: String) -> String! {
   let all = counts(s)?
 
   // Queues and states, as rows.
@@ -4090,7 +4143,7 @@ private fn page(s: Store, prefix: String, state: String, queue_name: String) -> 
       "<button onclick=\"act('/queues/{esc_url(name)}/pause')\">pause</button>"
     }
     rows = rows + "<tr><td>{escape_html(name)}{if stopped { " (paused)" } else { "" }}</td>"
-    for st in ["ready", "running", "done", "dead", "cancelled"] {
+    for st in State.all() {
       let n = all["{name}/{st}"] ?? 0
       rows = rows + "<td><a href=\"{escape_html(prefix)}/?state={st}&queue={esc_url(name)}\">{n}</a></td>"
     }
@@ -4101,7 +4154,7 @@ private fn page(s: Store, prefix: String, state: String, queue_name: String) -> 
   var jobs = ""
   for st in list(s, state, queue_name, 200)? {
     jobs = jobs + "<tr><td>{st.id}</td><td>{escape_html(st.queue)}</td><td>{escape_html(st.kind)}</td>"
-    jobs = jobs + "<td>{st.attempt}/{st.max_attempts}</td><td>{escape_html(st.state)}</td>"
+    jobs = jobs + "<td>{st.attempt}/{st.max_attempts}</td><td>{st.state}</td>"
     jobs = jobs + "<td><code>{escape_html(clip(st.payload))}</code></td>"
     jobs = jobs + "<td>{escape_html(clip(st.last_error))}</td><td>{escape_html(st.progress)}</td>"
     jobs = jobs + "<td><button onclick=\"act('/jobs/{st.id}/retry')\">retry</button> "
@@ -4109,7 +4162,8 @@ private fn page(s: Store, prefix: String, state: String, queue_name: String) -> 
     jobs = jobs + "<button onclick=\"act('/jobs/{st.id}/delete')\">delete</button></td></tr>"
   }
 
-  let title = if queue_name == "" { escape_html(state) } else { "{escape_html(state)} in {escape_html(queue_name)}" }
+  let shown = state_text(state)
+  let title = if queue_name == "" { shown } else { "{shown} in {escape_html(queue_name)}" }
   """
   <!DOCTYPE html>
   <html lang="en"><head><meta charset="utf-8"><title>Jobs</title>
@@ -4297,7 +4351,7 @@ private fn broker_arrives_whole(s: Store, q: String) -> ! {
   expect_int("its time limit", got[0].timeout_ms, 5_000)
   expect("its meta", got[0].meta["chain"] ?? "(none)", "[]")
   let finish = s.finish
-  finish(got[0], Finish("done", "", 0, true, 0, ""))?
+  finish(got[0], Finish(Done, "", 0, true, 0, ""))?
 
   let ids = push_all(s, [job("check", "1").on_queue(q), job("check", "2").on_queue(q)])?
   expect_int("push_all gives an id per job", ids.len(), 2)
@@ -4305,7 +4359,7 @@ private fn broker_arrives_whole(s: Store, q: String) -> ! {
   let both = claim_within(s, q, 2, 5_000)?
   expect_int("both arrive", both.len(), 2)
   for b in both {
-    finish(b, Finish("done", "", 0, true, 0, ""))?
+    finish(b, Finish(Done, "", 0, true, 0, ""))?
   }
 }
 
@@ -4321,11 +4375,11 @@ private fn broker_queues_and_delays(s: Store, q: String) -> ! {
   expect_int("the delayed job comes", got.len(), 1)
   expect_int("it's the delayed one, not another queue's", got[0].id, later)
   expect_true("not before its time", time.now_ms() - pushed >= 900)
-  finish(got[0], Finish("done", "", 0, true, 0, ""))?
+  finish(got[0], Finish(Done, "", 0, true, 0, ""))?
 
   let other = claim_within(s, "{q}-other", 1, 5_000)?
   expect_int("the other queue keeps its job", other.len(), 1)
-  finish(other[0], Finish("done", "", 0, true, 0, ""))?
+  finish(other[0], Finish(Done, "", 0, true, 0, ""))?
 }
 
 private fn broker_retries(s: Store, q: String) -> ! {
@@ -4336,7 +4390,7 @@ private fn broker_retries(s: Store, q: String) -> ! {
 
   // Tried again now: back, its attempt goes on, errors and meta kept.
   j.meta["seen"] = "1"
-  finish(j, Finish("ready", "first failure", 0, true, 1, ""))?
+  finish(j, Finish(Ready, "first failure", 0, true, 1, ""))?
   j = claim_within(s, q, 1, 5_000)?[0]
   expect_int("the same job", j.id, id)
   expect_int("the second attempt", j.attempt, 2)
@@ -4344,18 +4398,18 @@ private fn broker_retries(s: Store, q: String) -> ! {
   expect("meta given at the end is kept", j.meta["seen"] ?? "", "1")
 
   // Not counted: the attempt is given back.
-  finish(j, Finish("ready", "snoozed", 0, false, 1, ""))?
+  finish(j, Finish(Ready, "snoozed", 0, false, 1, ""))?
   j = claim_within(s, q, 1, 5_000)?[0]
   expect_int("an attempt not counted is given back", j.attempt, 2)
 
   // Later: not before its wait.
   let at = time.now_ms()
-  finish(j, Finish("ready", "later", 1_000, true, 1, ""))?
+  finish(j, Finish(Ready, "later", 1_000, true, 1, ""))?
   expect_int("not at once", claim(q, 1)?.len(), 0)
   j = claim_within(s, q, 1, 10_000)?[0]
   expect_true("after its wait", time.now_ms() - at >= 900)
   expect_int("the third attempt", j.attempt, 3)
-  finish(j, Finish("done", "", 0, true, 1, ""))?
+  finish(j, Finish(Done, "", 0, true, 1, ""))?
 }
 
 private fn broker_done_and_dead(s: Store, q: String) -> ! {
@@ -4364,8 +4418,8 @@ private fn broker_done_and_dead(s: Store, q: String) -> ! {
   let _ = push(s, job("check", "dead").on_queue(q))?
   let got = claim_within(s, q, 2, 5_000)?
   expect_int("both arrive", got.len(), 2)
-  finish(got[0], Finish("done", "", 0, true, 0, "42 rows"))?
-  finish(got[1], Finish("dead", "gone", 0, true, 1, ""))?
+  finish(got[0], Finish(Done, "", 0, true, 0, "42 rows"))?
+  finish(got[1], Finish(Dead, "gone", 0, true, 1, ""))?
   expect_int("done and dead jobs don't come back", claim_within(s, q, 1, 1_500)?.len(), 0)
 }
 
@@ -4381,8 +4435,8 @@ private fn broker_redelivers(s: Store, q: String) -> ! {
   expect_int("its attempt counted", again[0].attempt, 2)
 
   // The first worker, late, finishing: nothing breaks, nothing changes.
-  finish(first, Finish("done", "", 0, true, 0, ""))?
-  finish(again[0], Finish("done", "", 0, true, 0, ""))?
+  finish(first, Finish(Done, "", 0, true, 0, ""))?
+  finish(again[0], Finish(Done, "", 0, true, 0, ""))?
   expect_int("then it's gone", claim_within(s, q, 1, 1_500)?.len(), 0)
 }
 
@@ -4402,7 +4456,7 @@ private fn check_wall_clock(s: Store, q: String) -> ! {
   let got = claim(q, 5)?
   expect_int("jobs due by the wall clock", got.len(), 1)
   expect_int("the job due a minute ago", got[0].id, due)
-  expect("the job due in a minute", found(s, later)?.state, "ready")
+  expect("the job due in a minute", found(s, later)?.state.text(), "ready")
 }
 
 private fn expect(what: String, got: String, want: String) -> ! {
@@ -4436,7 +4490,7 @@ private fn check_push_and_find(s: Store, q: String) -> ! {
   expect("its kind", st.kind, "check")
   expect("its payload", st.payload, "héllo, Montréal")
   expect("its queue", st.queue, q)
-  expect("its state", st.state, "ready")
+  expect("its state", st.state.text(), "ready")
   expect_int("its attempt", st.attempt, 0)
   expect_int("its tries", st.max_attempts, 4)
   expect("its meta", st.meta["chain"] ?? "(none)", "[]")
@@ -4463,13 +4517,13 @@ private fn check_claim_order(s: Store, q: String) -> ! {
   expect_int("priority 0 first, oldest first", got[0].id, first)
   expect_int("then the next", got[1].id, second)
   expect_int("a claimed job's attempt is counted", got[0].attempt, 1)
-  expect("a claimed job runs", found(s, first)?.state, "running")
+  expect("a claimed job runs", found(s, first)?.state.text(), "running")
 
   let rest = claim(q, 10)?
   expect_int("then the lower priority, not the later one", rest.len(), 1)
   expect_int("the lower priority", rest[0].id, low)
   expect_int("nothing left that's due", claim(q, 10)?.len(), 0)
-  expect("the later one waits", found(s, later)?.state, "ready")
+  expect("the later one waits", found(s, later)?.state.text(), "ready")
   expect_int("another queue's jobs aren't taken", claim("{q}-other", 10)?.len(), 0)
 }
 
@@ -4482,7 +4536,7 @@ private fn check_unique(s: Store, q: String) -> ! {
 
   // Until done and kept: still taken after it ran.
   let got = claim(q, 10)?
-  finish(got[0], Finish("done", "", 0, true, 0, ""))?
+  finish(got[0], Finish(Done, "", 0, true, 0, ""))?
   expect_int("still taken once done", push(s, job("check", "3").on_queue(q).unique_by("{q}-k"))?, a)
 
   // Until started: free once it runs.
@@ -4502,7 +4556,7 @@ private fn check_unique(s: Store, q: String) -> ! {
   // A dead job's key is free.
   let f = push(s, job("check", "10").on_queue("{q}-dead").unique_by("{q}-d"))?
   let taken = claim("{q}-dead", 1)?
-  finish(taken[0], Finish("dead", "gone", 0, true, 1, ""))?
+  finish(taken[0], Finish(Dead, "gone", 0, true, 1, ""))?
   expect_true("free once dead", push(s, job("check", "11").on_queue("{q}-dead").unique_by("{q}-d"))? != f)
 }
 
@@ -4518,9 +4572,9 @@ private fn check_finish(s: Store, q: String) -> ! {
 
   // Tried again now: claimable, its attempt goes on.
   j.meta["seen"] = "1"
-  finish(j, Finish("ready", "first failure", 0, true, 1, ""))?
+  finish(j, Finish(Ready, "first failure", 0, true, 1, ""))?
   let st = found(s, id)?
-  expect("tried again: ready", st.state, "ready")
+  expect("tried again: ready", st.state.text(), "ready")
   expect("its error", st.last_error, "first failure")
   expect("meta given at the end is kept", st.meta["seen"] ?? "", "1")
   j = claim(q, 1)?[0]
@@ -4528,21 +4582,21 @@ private fn check_finish(s: Store, q: String) -> ! {
   expect_int("its errors are kept", j.exceptions, 1)
 
   // Not counted: the attempt is given back.
-  finish(j, Finish("ready", "snoozed", 0, false, 1, ""))?
+  finish(j, Finish(Ready, "snoozed", 0, false, 1, ""))?
   j = claim(q, 1)?[0]
   expect_int("an attempt not counted is given back", j.attempt, 2)
 
   // Later: not claimable yet.
-  finish(j, Finish("ready", "later", 3_600_000, true, 1, ""))?
+  finish(j, Finish(Ready, "later", 3_600_000, true, 1, ""))?
   expect_int("not before its time", claim(q, 1)?.len(), 0)
 
   // Done, with a result; finishing again changes nothing.
   let id2 = push(s, job("check", "y").on_queue("{q}-2"))?
   let k = claim("{q}-2", 1)?[0]
-  finish(k, Finish("done", "", 0, true, 0, "42 rows"))?
-  finish(k, Finish("dead", "late", 0, true, 1, ""))?
+  finish(k, Finish(Done, "", 0, true, 0, "42 rows"))?
+  finish(k, Finish(Dead, "late", 0, true, 1, ""))?
   let done = found(s, id2)?
-  expect("done", done.state, "done")
+  expect("done", done.state.text(), "done")
   expect("its result", done.result, "42 rows")
 }
 
@@ -4551,31 +4605,26 @@ private fn check_changes(s: Store, q: String) -> ! {
   let finish = s.finish
   let change = s.change
   let a = push(s, job("check", "a").on_queue(q))?
-  expect_true("a waiting job is cancelled", change(a, "cancel")?)
-  expect("cancelled", found(s, a)?.state, "cancelled")
-  expect_true("a cancelled job can't be cancelled again", not change(a, "cancel")?)
-  expect_true("a cancelled job is retried", change(a, "retry")?)
+  expect_true("a waiting job is cancelled", change(a, Cancel)?)
+  expect("cancelled", found(s, a)?.state.text(), "cancelled")
+  expect_true("a cancelled job can't be cancelled again", not change(a, Cancel)?)
+  expect_true("a cancelled job is retried", change(a, Retry)?)
   let again = found(s, a)?
-  expect("retried: ready", again.state, "ready")
+  expect("retried: ready", again.state.text(), "ready")
   expect_int("from its first try", again.attempt, 0)
 
   let j = claim(q, 1)?[0]
-  expect_true("a running job isn't cancelled", not change(a, "cancel")?)
-  expect_true("a running job isn't deleted", not change(a, "delete")?)
-  expect_true("a running job isn't retried", not change(a, "retry")?)
-  finish(j, Finish("dead", "gone", 0, true, 1, ""))?
-  expect_true("a dead job is retried", change(a, "retry")?)
-  expect_true("a ready job is deleted", change(a, "delete")?)
+  expect_true("a running job isn't cancelled", not change(a, Cancel)?)
+  expect_true("a running job isn't deleted", not change(a, Delete)?)
+  expect_true("a running job isn't retried", not change(a, Retry)?)
+  finish(j, Finish(Dead, "gone", 0, true, 1, ""))?
+  expect_true("a dead job is retried", change(a, Retry)?)
+  expect_true("a ready job is deleted", change(a, Delete)?)
   match find(s, a)? {
     some(_) -> return Failed("queue store check: a deleted job was still found")
     none -> {}
   }
-  expect_true("a job that doesn't exist isn't changed", not change(a, "retry")?)
-  let refused = match change(a, "archive") {
-    ok(_) -> "ok"
-    err(e) -> e.message
-  }
-  expect("an unknown change", refused, "queue: a job can be retried, cancelled or deleted, not archive")
+  expect_true("a job that doesn't exist isn't changed", not change(a, Retry)?)
 }
 
 private fn check_lists(s: Store, q: String) -> ! {
@@ -4585,23 +4634,23 @@ private fn check_lists(s: Store, q: String) -> ! {
   let b = push(s, job("check", "b").on_queue(q))?
   let c = push(s, job("check", "c").on_queue(q))?
   let j = claim(q, 1)?[0]
-  finish(j, Finish("dead", "gone", 0, true, 1, ""))?
+  finish(j, Finish(Dead, "gone", 0, true, 1, ""))?
 
-  let ready = list(s, "ready", q, 10)?
+  let ready = list(s, Ready, q, 10)?
   expect_int("two wait", ready.len(), 2)
   expect_int("oldest first", ready[0].id, b)
   expect_int("then", ready[1].id, c)
-  expect_int("at most n", list(s, "", q, 2)?.len(), 2)
-  expect_int("every state", list(s, "", q, 10)?.len(), 3)
-  expect_int("the dead one", list(s, "dead", q, 10)?[0].id, a)
+  expect_int("at most n", list(s, none, q, 2)?.len(), 2)
+  expect_int("every state", list(s, none, q, 10)?.len(), 3)
+  expect_int("the dead one", list(s, Dead, q, 10)?[0].id, a)
 
   let all = counts(s)?
   expect_int("counts: ready", all["{q}/ready"] ?? 0, 2)
   expect_int("counts: dead", all["{q}/dead"] ?? 0, 1)
 
-  expect_int("clear the dead", clear(s, q, "dead")?, 1)
-  expect_int("clear the rest", clear(s, q, "")?, 2)
-  expect_int("nothing left", list(s, "", q, 10)?.len(), 0)
+  expect_int("clear the dead", clear(s, q, Dead)?, 1)
+  expect_int("clear the rest", clear(s, q, none)?, 2)
+  expect_int("nothing left", list(s, none, q, 10)?.len(), 0)
 }
 
 private fn check_rescue_and_prune(s: Store, q: String) -> ! {
@@ -4615,19 +4664,19 @@ private fn check_rescue_and_prune(s: Store, q: String) -> ! {
   time.sleep(30)
   expect_true("both are rescued", rescue(0)? >= 2)
   let ra = found(s, a)?
-  expect("one with tries left is ready", ra.state, "ready")
+  expect("one with tries left is ready", ra.state.text(), "ready")
   expect("its error says why", ra.last_error, "its worker stopped while running it")
-  expect("one out of tries is dead", found(s, b)?.state, "dead")
+  expect("one out of tries is dead", found(s, b)?.state.text(), "dead")
 
   let j = claim(q, 1)?[0]
-  finish(j, Finish("done", "", 0, true, 0, ""))?
+  finish(j, Finish(Done, "", 0, true, 0, ""))?
   time.sleep(30)
   expect_true("old done jobs go", prune(10)? >= 1)
   match find(s, a)? {
     some(_) -> return Failed("queue store check: a pruned job was still found")
     none -> {}
   }
-  expect("a dead job stays", found(s, b)?.state, "dead")
+  expect("a dead job stays", found(s, b)?.state.text(), "dead")
 }
 
 private fn check_wake(s: Store, q: String) -> ! {

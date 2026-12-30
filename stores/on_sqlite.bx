@@ -444,6 +444,8 @@ private fn sq_before(a: sqlite.Row, b: sqlite.Row) -> Bool {
   (a.int("id") ?? 0) < (b.int("id") ?? 0)
 }
 
+// Only for the try that it's about: a job taken from a slow worker and given to
+// another isn't the first one's to end any more.
 private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
   let back = if f.counted { 0 } else { 1 }
   var done = j
@@ -460,10 +462,10 @@ private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
       run_at = case when ?2 = 'ready' then ?7 + ?8 else run_at end,
       finished_at = case when ?2 = 'ready' then null else ?7 end,
       unique_hold = case when ?2 in ('dead', 'cancelled') then null else unique_hold end
-    where id = ?1 and state = 'running'
+    where id = ?1 and state = 'running' and attempt = ?9
     """,
     [int_value(j.id), text_value(f.state.text()), text_value(f.error), text_value(f.result),
-      text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms)],
+      text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms), int_value(j.attempt)],
   )?
 }
 

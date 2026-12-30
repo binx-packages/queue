@@ -415,6 +415,7 @@ private fn pg_claim(db: postgres.Conn, name: String, n: Int) -> List[Job]! {
   jobs
 }
 
+// Only for the try that it's about (see on_sqlite.bx).
 private fn pg_finish(db: postgres.Conn, j: Job, f: Finish) -> ! {
   let back = if f.counted { 0 } else { 1 }
   var done = j
@@ -430,9 +431,9 @@ private fn pg_finish(db: postgres.Conn, j: Job, f: Finish) -> ! {
       run_at = case when $2 = 'ready' then now() + $7::bigint * interval '1 millisecond' else run_at end,
       finished_at = case when $2 = 'ready' then null else now() end,
       unique_hold = case when $2 in ('dead', 'cancelled') then null else unique_hold end
-    where id = $1::bigint and state = 'running'
+    where id = $1::bigint and state = 'running' and attempt = $8::int
     """,
-    ["{j.id}", f.state.text(), f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}"],
+    ["{j.id}", f.state.text(), f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}", "{j.attempt}"],
   )?
 }
 

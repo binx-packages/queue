@@ -29,6 +29,7 @@ fn check_store(s: Store) -> ! {
   check_changes(s, "{p}-e")?
   check_lists(s, "{p}-f")?
   check_rescue_and_prune(s, "{p}-g")?
+  check_late_finish(s, "{p}-j")?
   check_wake(s, "{p}-h")?
   check_wall_clock(s, "{p}-i")?
   match s.coord {
@@ -234,6 +235,33 @@ private fn check_rescue_and_prune(s: Store, q: String) -> ! {
     none -> {}
   }
   expect("a dead job stays", found(s, b)?.state.text(), "dead")
+}
+
+/*
+  A worker that took too long (its computer slept, its network was gone) had
+  its job given to another one. What it says at last is about its own try, and
+  must not end the other's: that one is still working, and may still fail.
+*/
+private fn check_late_finish(s: Store, q: String) -> ! {
+  let claim = s.claim
+  let finish = s.finish
+  let rescue = s.rescue
+  let id = push(s, job("check", "slow").on_queue(q).with_timeout(1))?
+  let late = claim(q, 1)?[0]
+  time.sleep(30)
+  expect_true("the slow worker's job is rescued", rescue(0)? >= 1)
+  let now = claim(q, 1)?[0]
+  expect_int("the second try", now.attempt, 2)
+
+  finish(late, Finish(stores.Done, "", 0, true, 0, "too late"))?
+  let st = found(s, id)?
+  expect("a late finish changes nothing", st.state.text(), "running")
+  expect_int("nor the tries", st.attempt, 2)
+
+  finish(now, Finish(stores.Done, "", 0, true, 0, "in time"))?
+  let last = found(s, id)?
+  expect("the second try ends it", last.state.text(), "done")
+  expect("with its own answer", last.result, "in time")
 }
 
 /*

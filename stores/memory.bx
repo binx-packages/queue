@@ -268,7 +268,8 @@ type Mem {
     match m.jobs[j.id] {
       none -> {}
       some(rec) -> {
-        if rec.state != stores.InProgress {
+        // Not running, or on another try, given to another worker meanwhile.
+        if rec.state != stores.InProgress or rec.job.attempt != j.attempt {
           return m
         }
         var x = rec

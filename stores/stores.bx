@@ -14,7 +14,9 @@ import stores.encryption
               gives the existing job's id, or 0 if the store can't tell)
     claim     takes up to n ready jobs of a queue that are due, marks
               them running and counts the attempt
-    finish    records how an attempt ended (only for a running job)
+    finish    records how an attempt ended: only for a running job, and only
+              for the attempt it's on (`Job.attempt`), as another worker
+              may have it by now
     touch     records a running job's progress
     find      one job, in any state
     list      jobs in a state (none for all), of a queue ("" for all),

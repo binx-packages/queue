@@ -92,7 +92,11 @@ private fn clip(text: String) -> String {
   if text.len() <= 200 {
     return text
   }
-  text.slice(0, 200) + "..."
+  var end = 200
+  while end > 0 and text.byte(end) & 0xC0 == 0x80 {
+    end -= 1
+  }
+  text.slice(0, end) + "..."
 }
 
 // A queue name inside a link: only letters, digits and - _ . are kept as

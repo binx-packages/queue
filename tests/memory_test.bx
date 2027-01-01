@@ -1,3 +1,5 @@
+import http
+import jobs.jobs
 import queue
 import time
 
@@ -37,4 +39,17 @@ fn test_the_memory_store_takes_the_earliest_due_first() -> ! {
   assert_eq(got.len(), 2)
   assert_eq(got[0].payload, "Montreal")
   assert_eq(got[1].payload, "Quebec")
+}
+
+// A long text is cut for the page, never inside a letter.
+fn test_the_dashboard_with_accents() -> ! {
+  for before in ["", "x"] {
+    let store = queue.memory()
+    let _ = queue.push(store, queue.job("note", before + "é".repeat(300)))
+    let _ = queue.worker(store).handle("note", fn(_j) -> ! { return queue.fail_now(before + "é".repeat(300)) }).drain()
+    let page = queue.dashboard(store, "/jobs", fn(_r) => true)(http.incoming("GET", "/jobs"))
+    assert_eq(page.code, 200)
+    assert(page.body.contains("éé..."))
+  }
+  assert_eq(jobs.short("x" + "é".repeat(60)), "x" + "é".repeat(39) + "...")
 }

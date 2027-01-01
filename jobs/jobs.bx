@@ -229,7 +229,11 @@ private fn short(text: String) -> String {
   if text.len() <= 80 {
     return text
   }
-  text.slice(0, 80) + "..."
+  var end = 80
+  while end > 0 and text.byte(end) & 0xC0 == 0x80 {
+    end -= 1
+  }
+  text.slice(0, end) + "..."
 }
 
 // The trace this process belongs to (from the observe package's process

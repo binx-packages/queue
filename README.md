@@ -137,7 +137,7 @@ queue.job("rebuild_index", "").unique_until_started("rebuild")               // 
 ```
 
 - `unique_by(key)`: while a job with the same key waits, runs, or is done and kept (a day by default, see `keep_done`), pushing another does nothing and gives the existing job's id. A payment is charged once. A dead or cancelled job lets go of its key.
-- `unique_for(key, ms)`: unique for that long from when it was pushed, whatever happens to it.
+- `unique_for(key, ms)`: unique for that long from when it was pushed, whatever happens to it: done, dead, cancelled, or lost with its worker. The job that holds the key is kept for that long, even past `keep_done`. Deleting it by hand lets the key go.
 - `unique_until_started(key)`: unique only while it waits; once it starts, the same job can be pushed again (Laravel's `ShouldBeUniqueUntilProcessing`).
 
 
@@ -178,7 +178,7 @@ queue.worker(jobs)
 | `.serve(name, n)` | `default`, 10 | A queue, and how many of its jobs run at once. |
 | `.serve_in_order(names, n)` | | Queues sharing `n` places, the first emptied before the next. |
 | `.poll_every(ms)` | 1000 | How often it looks for jobs anyway (delayed jobs come due without a notification). At least 10. |
-| `.keep_done(ms)` | a day | How long done and cancelled jobs are kept: their unique keys stay taken that long. |
+| `.keep_done(ms)` | a day | How long done and cancelled jobs are kept: the key of a done job (`unique_by`) stays taken that long. One with a longer `unique_for` is kept until that's over. |
 | `.save_for(ms)` | 30 seconds | How long it tries to save how a job ended when the database can't take it: a deadlock, a server that starts again. A job whose end can't be saved runs again later. |
 | `.in_zone(zone)` | UTC | The time zone schedules are read in. |
 

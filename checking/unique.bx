@@ -1,0 +1,50 @@
+/*
+  Checking how long a store keeps a unique key that is held for a time.
+*/
+
+import time
+import checking.expecting.{expect_int, expect_true}
+import jobs.jobs.{Job, job}
+import jobs.managing.{cancel, find, push, retry}
+import stores.stores.{Finish, Store}
+
+// `unique_for` holds the key for its time, whatever happens to the job: done
+// and its time to be kept over, dead, or cancelled.
+fn check_unique_for(s: Store, q: String) -> ! {
+  let hour = 3_600_000
+  let keyed = fn(key: String, ms: Int) -> Job { job("check", key).on_queue(q).unique_for("{q}-{key}", ms) }
+
+  let done = push(s, keyed("done", hour))?
+  s.finish(s.claim(q, 1)?[0], Finish(stores.Done, "", 0, true, 0, ""))?
+  let short = push(s, keyed("short", 100))?
+  s.finish(s.claim(q, 1)?[0], Finish(stores.Done, "", 0, true, 0, ""))?
+  time.sleep(150)
+  let _ = s.prune(10)?
+  expect_int("unique_for holds its key when done jobs are removed", push(s, keyed("done", hour))?, done)
+  let left = match find(s, short)? { some(_) -> 1, none -> 0 }
+  expect_int("done jobs kept when their unique_for is over", left, 0)
+
+  let dead = push(s, keyed("dead", hour))?
+  s.finish(s.claim(q, 1)?[0], Finish(stores.Dead, "gone", 0, true, 1, ""))?
+  expect_int("unique_for holds its key when the job is dead", push(s, keyed("dead", hour))?, dead)
+  expect_true("a dead job with a unique_for is tried again", retry(s, dead)?)
+  expect_int("and holds its key still", push(s, keyed("dead", hour))?, dead)
+
+  expect_true("a job with a unique_for is cancelled", cancel(s, dead)?)
+  expect_int("unique_for holds its key when the job is cancelled", push(s, keyed("dead", hour))?, dead)
+
+  // One that's unique while it waits lets its key go when it's cancelled, and
+  // takes it back when it's tried again.
+  let plain = push(s, job("check", "plain").on_queue(q).unique_by("{q}-plain").delay(hour))?
+  expect_true("a unique job is cancelled", cancel(s, plain)?)
+  expect_true("a unique job is tried again", retry(s, plain)?)
+  expect_int("and holds its key again", push(s, job("check", "plain").on_queue(q).unique_by("{q}-plain"))?, plain)
+  expect_true("a unique job is cancelled again", cancel(s, plain)?)
+
+  // Lost with its worker in its last try.
+  let lost = push(s, keyed("lost", hour).tries(1).with_timeout(1))?
+  let _ = s.claim(q, 1)?
+  time.sleep(30)
+  let _ = s.rescue(0)?
+  expect_int("unique_for holds its key when the job is lost", push(s, keyed("lost", hour))?, lost)
+}

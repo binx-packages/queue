@@ -340,10 +340,16 @@ type Mem {
       some(rec) -> {
         var x = rec
         if what == stores.Retry and (rec.state == stores.Dead or rec.state == stores.Cancelled) {
+          let now = time.now().unix_ms()
           x.state = stores.Ready
           x.job.attempt = 0
-          x.run_at = time.now().unix_ms()
+          x.run_at = now
           x.finished = 0
+          // Its unique key back, unless another job holds it now.
+          let key = rec.job.unique_key ?? ""
+          if key != "" and (m.taken(rec.job, now) ?? 0) == 0 {
+            m.ids_by_key[key] = id
+          }
           m.jobs[id] = x
           for w in m.wakers {
             if listed(w.names, x.job.queue) {
@@ -357,7 +363,7 @@ type Mem {
           m.jobs[id] = x
           r.send(true)
         } else if what == stores.Delete and rec.state != stores.InProgress {
-          m.jobs.remove(id)
+          m = m.drop(rec.job)
           r.send(true)
         } else {
           r.send(false)
@@ -377,7 +383,7 @@ type Mem {
         none -> rec.state != stores.InProgress
       }
       if state_ok and (name == "" or rec.job.queue == name) {
-        m.jobs.remove(id)
+        m = m.drop(rec.job)
         gone += 1
       }
     }
@@ -419,14 +425,35 @@ type Mem {
     m
   }
 
+  // Forgets a job, and its unique key unless another job has it by now.
+  private fn drop(self, j: Job) -> Mem {
+    var m = self
+    let key = j.unique_key ?? ""
+    if (m.ids_by_key[key] ?? 0) == j.id {
+      m.ids_by_key.remove(key)
+    }
+    m.jobs.remove(j.id)
+    m
+  }
+
   fn prune(self, ms: Int, r: Channel[Int]) -> Mem {
     var m = self
     let now = time.now().unix_ms()
+    for key in m.kv.keys() {
+      match m.live(key) {
+        some(_) -> {}
+        none -> m.kv.remove(key)
+      }
+    }
     var n = 0
     for id in m.jobs.keys() {
       let rec = m.jobs[id] ?? panic("queue: unreachable")
       if (rec.state == stores.Done or rec.state == stores.Cancelled) and rec.finished < now - ms {
-        m.jobs.remove(id)
+        if now < rec.inserted + rec.job.unique_for_ms {
+          // Its unique key is held for a time that isn't over.
+          continue
+        }
+        m = m.drop(rec.job)
         n += 1
       }
     }

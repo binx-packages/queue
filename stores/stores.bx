@@ -29,7 +29,9 @@ import stores.encryption
     rescue    running jobs whose worker stopped answering (past their time
               limit and `grace` ms more): back to ready, or dead after
               their last try
-    prune     done and cancelled jobs older than ms
+    prune     done and cancelled jobs older than ms, giving how many; but
+              not one whose `unique_for` still holds its key. Locks and
+              counters whose time is over go too
     wake      a channel that gets a queue's name when a job is pushed to
               one of these queues, or none: workers then look on a timer
     coord     locks and counters (see Coord), if the store can keep them

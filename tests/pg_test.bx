@@ -163,6 +163,24 @@ fn test_a_worker_that_loses_its_table() -> ! {
   db.close()
 }
 
+// What a limit, a batch or a lock kept stayed in the table when its time was
+// over.
+fn test_values_whose_time_is_over_are_removed() -> ! {
+  let db = fresh("values_over")?
+  let s = queue.postgres(db)
+  let c = s.coord ?? panic("no coord")
+  let _ = c.add("over", 1, 1)?
+  let _ = c.append("over too", "a", 1)?
+  let _ = c.lock("kept", 60_000)?
+  c.set("for good", "x", 0)?
+  time.sleep(20)
+  let _ = s.prune(86_400_000)?
+
+  let left = db.query("select key from binx_queue_kv order by key", [])?
+  assert_eq(left.map(fn(r) => r.string("key") ?? ""), ["for good", "kept"])
+  db.close()
+}
+
 // ------------------------------------------------------------ shards
 
 /*

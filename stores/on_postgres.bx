@@ -299,7 +299,7 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
         update binx_jobs set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
           finished_at = case when attempt >= max_attempts then now() end,
-          unique_hold = case when attempt >= max_attempts then null else unique_hold end,
+          unique_hold = case when attempt >= max_attempts and (hold_until is null or hold_until <= now()) then null else unique_hold end,
           run_at = now(),
           last_error = 'its worker stopped while running it'
         where state = 'running'
@@ -309,11 +309,14 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
       )
     },
     fn(ms: Int) -> Int! {
+      let _ = db.exec("delete from binx_queue_kv where expires_at <= now()", [])?
+      // A job whose `unique_for` isn't over stays, as it holds the key.
       db.exec(
         """
         delete from binx_jobs
         where state in ('done', 'cancelled')
           and finished_at < now() - $1::bigint * interval '1 millisecond'
+          and (unique_hold is null or hold_until is null or hold_until <= now())
         """,
         ["{ms}"],
       )
@@ -430,7 +433,7 @@ private fn pg_finish(db: postgres.Conn, j: Job, f: Finish) -> ! {
       attempt = attempt - $6::int,
       run_at = case when $2 = 'ready' then now() + $7::bigint * interval '1 millisecond' else run_at end,
       finished_at = case when $2 = 'ready' then null else now() end,
-      unique_hold = case when $2 in ('dead', 'cancelled') then null else unique_hold end
+      unique_hold = case when $2 in ('dead', 'cancelled') and (hold_until is null or hold_until <= now()) then null else unique_hold end
     where id = $1::bigint and state = 'running' and attempt = $8::int
     """,
     ["{j.id}", f.state.text(), f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}", "{j.attempt}"],
@@ -443,7 +446,7 @@ private fn pg_change(db: postgres.Conn, id: Int, what: Change) -> Bool! {
       """
       update binx_jobs set state = 'ready', attempt = 0, run_at = now(), finished_at = null,
         unique_hold = case when unique_key is not null and not exists (
-          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key
+          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key and other.id <> binx_jobs.id
         ) then unique_key end
       where id = $1::bigint and state in ('dead', 'cancelled')
       returning queue
@@ -458,7 +461,11 @@ private fn pg_change(db: postgres.Conn, id: Int, what: Change) -> Bool! {
   }
   if what == stores.Cancel {
     let n = db.exec(
-      "update binx_jobs set state = 'cancelled', finished_at = now(), unique_hold = null where id = $1::bigint and state = 'ready'",
+      """
+      update binx_jobs set state = 'cancelled', finished_at = now(),
+        unique_hold = case when hold_until > now() then unique_hold end
+      where id = $1::bigint and state = 'ready'
+      """,
       ["{id}"],
     )?
     return n > 0

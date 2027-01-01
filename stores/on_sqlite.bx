@@ -323,7 +323,7 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
         update binx_jobs set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
           finished_at = case when attempt >= max_attempts then ?1 end,
-          unique_hold = case when attempt >= max_attempts then null else unique_hold end,
+          unique_hold = case when attempt >= max_attempts and (hold_until is null or hold_until <= ?1) then null else unique_hold end,
           run_at = ?1,
           last_error = 'its worker stopped while running it'
         where state = 'running' and started_at < ?1 - (timeout_ms + ?2)
@@ -332,9 +332,16 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
       )
     },
     fn(ms: Int) -> Int! {
+      let now = time.now().unix_ms()
+      let _ = db.exec_with("delete from binx_queue_kv where expires_at <= ?1", [int_value(now)])?
+      // A job whose `unique_for` isn't over stays, as it holds the key.
       db.exec_with(
-        "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < ?1",
-        [int_value(time.now().unix_ms() - ms)],
+        """
+        delete from binx_jobs
+        where state in ('done', 'cancelled') and finished_at < ?1
+          and (unique_hold is null or hold_until is null or hold_until <= ?2)
+        """,
+        [int_value(now - ms), int_value(now)],
       )
     },
     fn(names: List[String]) -> Wake?! {
@@ -461,7 +468,7 @@ private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
       attempt = attempt - ?6,
       run_at = case when ?2 = 'ready' then ?7 + ?8 else run_at end,
       finished_at = case when ?2 = 'ready' then null else ?7 end,
-      unique_hold = case when ?2 in ('dead', 'cancelled') then null else unique_hold end
+      unique_hold = case when ?2 in ('dead', 'cancelled') and (hold_until is null or hold_until <= ?7) then null else unique_hold end
     where id = ?1 and state = 'running' and attempt = ?9
     """,
     [int_value(j.id), text_value(f.state.text()), text_value(f.error), text_value(f.result),
@@ -476,7 +483,7 @@ private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: Chang
       """
       update binx_jobs set state = 'ready', attempt = 0, run_at = ?2, finished_at = null,
         unique_hold = case when unique_key is not null and not exists (
-          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key
+          select 1 from binx_jobs other where other.unique_hold = binx_jobs.unique_key and other.id <> binx_jobs.id
         ) then unique_key end
       where id = ?1 and state in ('dead', 'cancelled')
       returning queue
@@ -491,7 +498,11 @@ private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: Chang
   }
   if what == stores.Cancel {
     let n = db.exec_with(
-      "update binx_jobs set state = 'cancelled', finished_at = ?2, unique_hold = null where id = ?1 and state = 'ready'",
+      """
+      update binx_jobs set state = 'cancelled', finished_at = ?2,
+        unique_hold = case when hold_until > ?2 then unique_hold end
+      where id = ?1 and state = 'ready'
+      """,
       [int_value(id), int_value(now)],
     )?
     return n > 0

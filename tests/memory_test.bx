@@ -53,3 +53,37 @@ fn test_the_dashboard_with_accents() -> ! {
   }
   assert_eq(jobs.short("x" + "é".repeat(60)), "x" + "é".repeat(39) + "...")
 }
+
+// What a limit, a batch or a lock kept stayed in memory when its time was over,
+// and so did the unique keys of jobs that were gone.
+fn test_the_memory_store_forgets_what_is_over() {
+  let numbers: Channel[Int] = channel()
+  let answers: Channel[Bool] = channel()
+  let ids: Channel[List[Int]] = channel()
+  var m = queue.Mem(1, {}, [], {}, {})
+  m = m.add("over", 1, 1, numbers)
+  m = m.add("kept", 1, 60_000, numbers)
+  m = m.add("for good", 1, 0, numbers)
+
+  let names = ["deleted", "cleared", "pruned", "waits"]
+  m = m.push(names.map(fn(name) => queue.job("k", "").on_queue(name).unique_by(name)), ids)
+  let pushed = ids.receive() ?? []
+  m = m.change(pushed[0], queue.Delete, answers)
+  m = m.clear("cleared", none, numbers)
+  m = m.change(pushed[2], queue.Cancel, answers)
+  time.sleep(20)
+  m = m.prune(5, numbers)
+
+  assert_eq(m.kv.keys(), ["kept", "for good"])
+  assert_eq(m.ids_by_key.keys(), ["waits"])
+}
+
+// A key another job has by now stays that job's.
+fn test_a_removed_job_leaves_anothers_key() -> ! {
+  let s = queue.memory()
+  let first = queue.push(s, queue.job("k", "").unique_by("order 7"))?
+  assert_eq(queue.cancel(s, first)?, true)
+  let second = queue.push(s, queue.job("k", "").unique_by("order 7"))?
+  assert_eq(queue.delete(s, first)?, true)
+  assert_eq(queue.push(s, queue.job("k", "").unique_by("order 7"))?, second)
+}

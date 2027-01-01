@@ -5,6 +5,7 @@
 import crypto
 import time
 import checking.expecting.{check_wake, expect, expect_int, expect_true, found}
+import checking.unique.{check_unique_for}
 import jobs.jobs.{job}
 import jobs.managing.{clear, counts, find, list, push, push_all}
 import stores.stores.{Coord, Finish, Store}
@@ -32,6 +33,7 @@ fn check_store(s: Store) -> ! {
   check_late_finish(s, "{p}-j")?
   check_wake(s, "{p}-h")?
   check_wall_clock(s, "{p}-i")?
+  check_unique_for(s, "{p}-l")?
   match s.coord {
     some(c) -> check_coord(c, p)?
     none -> {}

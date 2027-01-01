@@ -15,8 +15,10 @@ import workers.outcomes.{Outcome, after_finish, finish_of, outcome_of}
 import workers.workers.{Worker}
 
 // Runs one job, in its own process with its time limit, and records how it
-// went; then what follows (a chain's next job, a batch's counts...).
-fn attempt(w: Worker, j: Job, done: Channel[Int]) {
+// went; then what follows (a chain's next job, a batch's counts...). When
+// `owner`, the process that took the job, is stopped, so is the handler: the job
+// stays running, and is rescued later.
+fn attempt(w: Worker, j: Job, done: Channel[Int], owner: Process) {
   let started = time.now_ms()
   var job = j
   var held: List[String] = []
@@ -30,6 +32,7 @@ fn attempt(w: Worker, j: Job, done: Channel[Int]) {
   if outcome.how == "" {
     let result: Channel[Outcome] = channel(1)
     let p = spawn run_handler(w, job, result)
+    spawn process.follow(owner, p)
     outcome = match p.wait_within(job.timeout_ms) {
       none -> {
         p.stop_with("timed out")
@@ -42,7 +45,7 @@ fn attempt(w: Worker, j: Job, done: Channel[Int]) {
       some(exit) -> match exit {
         Finished -> result.receive_within(0).value() ?? Outcome("failed", "the handler ended without an answer", 0, "")
         Crashed(message) -> Outcome("failed", "crashed: {message}", 0, "")
-        Stopped(reason) -> Outcome("failed", "stopped: {reason}", 0, "")
+        Stopped(reason) -> Outcome(if owner.ended() { "given up" } else { "failed" }, "stopped: {reason}", 0, "")
       }
     }
   }
@@ -56,6 +59,10 @@ fn attempt(w: Worker, j: Job, done: Channel[Int]) {
       }
     }
     none -> {}
+  }
+
+  if outcome.how == "given up" {
+    return
   }
 
   let f = finish_of(w, job, outcome)

@@ -6,6 +6,18 @@ import process
 import time
 import stores.stores.{Wake}
 
+/*
+  Once every one of `fetchers` has ended, however that was (`stop`, a crash, a
+  supervisor that stops the process of `run`), the work beside them ends too,
+  and the store stops telling this worker of new jobs.
+*/
+fn end_with(fetchers: List[Process], helpers: List[Process], wake: Wake?) {
+  for p in fetchers {
+    p.wait()
+  }
+  stop_beside(helpers, wake)
+}
+
 // A started worker.
 type Running {
   fetchers: List[Process]
@@ -20,19 +32,20 @@ type Running {
     }
   }
 
-  // Stops now: jobs that were running are stopped too, and run again later
-  // by any worker (after their time limit and a minute).
+  // Stops now: jobs that were running are stopped too. They stay "running" in
+  // the store, and run again later by any worker (after their time limit and a
+  // minute).
   fn stop(self) {
-    self.stop_helpers()
+    stop_beside(self.helpers, self.wake)
     for p in self.fetchers {
       p.stop_with("the worker stopped")
     }
   }
 
   // Stops taking jobs, lets the running ones finish (up to `ms`), then
-  // stops: what a deploy wants (Laravel's `queue:restart`).
+  // stops, as `stop` does: what a deploy wants.
   fn stop_gracefully(self, ms: Int) {
-    self.stop_helpers()
+    stop_beside(self.helpers, self.wake)
     for q in self.quits {
       q.send(ms)
     }
@@ -45,17 +58,18 @@ type Running {
       p.stop_with("the worker stopped")
     }
   }
+}
 
-  private fn stop_helpers(self) {
-    match self.wake {
-      some(wk) -> {
-        let stop = wk.stop
-        stop()
-      }
-      none -> {}
+// Ends the work beside the fetchers. Safe to say twice.
+private fn stop_beside(helpers: List[Process], wake: Wake?) {
+  match wake {
+    some(wk) -> {
+      let stop = wk.stop
+      stop()
     }
-    for p in self.helpers {
-      p.stop_with("the worker stopped")
-    }
+    none -> {}
+  }
+  for p in helpers {
+    p.stop_with("the worker stopped")
   }
 }

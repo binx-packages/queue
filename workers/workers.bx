@@ -14,7 +14,7 @@ import stores.stores.{Store, need_coord}
 import workers.attempts.{attempt}
 import workers.events.{Event}
 import workers.fetching.{fetch, forward, housekeeping, keep_progress}
-import workers.running.{Running}
+import workers.running.{Running, end_with}
 import workers.schedules.{Scheduled, schedule}
 
 // What a worker runs for one kind of job.
@@ -219,6 +219,7 @@ type Worker {
     for s in w.schedules {
       helpers.push(spawn schedule(w, s))
     }
+    spawn end_with(procs, helpers, wake)
     Running(procs, helpers, quits, wake)
   }
 
@@ -254,7 +255,7 @@ type Worker {
           }
           for j in claim(name, q.concurrency)? {
             let done: Channel[Int] = channel(1)
-            attempt(w, j, done)
+            attempt(w, j, done, process.current())
             ran += 1
             more = true
           }

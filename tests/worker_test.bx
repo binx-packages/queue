@@ -776,6 +776,97 @@ fn test_stopping_gracefully() -> ! {
   assert_eq(state(s, later), queue.InProgress)
 }
 
+// Starts a job that takes 400 ms, ends its worker with `stop`, and gives what
+// the job said: "begins", and "ends" when it went on without its worker.
+fn said_by_a_job(stop: fn(queue.Worker, Channel[String])) -> List[String] {
+  let s = queue.memory()
+  let said: Channel[String] = channel()
+  let _ = queue.push(s, queue.job("slow", "")) catch e { panic(e.message) }
+  let w = queue.worker(s).poll_every(20).handle("slow", fn(_j: queue.Job) -> ! {
+    said.send("begins")
+    time.sleep(400)
+    said.send("ends")
+  })
+  let begun: Channel[String] = channel()
+  spawn stop(w, begun)
+  let first = said.receive_within(5_000).value() ?? "nothing"
+  begun.send("")
+  [first, said.receive_within(1_000).value() ?? "nothing more"]
+}
+
+// The worker stopped, and the jobs it was running went on: another worker could
+// run them again beside them.
+fn test_stopping_a_worker_stops_its_jobs() {
+  let now = said_by_a_job(fn(w: queue.Worker, begun: Channel[String]) {
+    let r = w.start() catch e { panic(e.message) }
+    let _ = begun.receive()
+    r.stop()
+  })
+  assert_eq(now, ["begins", "nothing more"])
+
+  let time_over = said_by_a_job(fn(w: queue.Worker, begun: Channel[String]) {
+    let r = w.start() catch e { panic(e.message) }
+    let _ = begun.receive()
+    r.stop_gracefully(50)
+  })
+  assert_eq(time_over, ["begins", "nothing more"])
+
+  // `run`, stopped with its process, as a supervisor does.
+  let with_its_process = said_by_a_job(fn(w: queue.Worker, begun: Channel[String]) {
+    let p = spawn run_it(w)
+    let _ = begun.receive()
+    p.stop()
+  })
+  assert_eq(with_its_process, ["begins", "nothing more"])
+
+  // `drain`, which runs the jobs in the process that calls it.
+  let drained = said_by_a_job(fn(w: queue.Worker, begun: Channel[String]) {
+    let p = spawn drain_it(w)
+    let _ = begun.receive()
+    p.stop()
+  })
+  assert_eq(drained, ["begins", "nothing more"])
+}
+
+fn run_it(w: queue.Worker) {
+  w.run() catch e { print(e.message) }
+}
+
+fn drain_it(w: queue.Worker) {
+  let _ = w.drain() catch e { panic(e.message) }
+}
+
+/*
+  A worker that ended with its process (a supervisor starts it again) stayed on
+  the store's list of those to wake, and every push left it a message that
+  nobody took; on PostgreSQL and Redis it kept a connection too.
+*/
+fn test_a_worker_that_ends_is_taken_off_the_wake_list() -> ! {
+  var s = queue.memory()
+  let wake = s.wake
+  let off: Channel[String] = channel()
+  s.wake = fn(names: List[String]) -> queue.Wake?! {
+    let w = wake(names)? ?? panic("the memory store wakes")
+    let stop = w.stop
+    queue.Wake(w.ch, fn() {
+      stop()
+      off.send("off")
+    })
+  }
+
+  for _ in 0..3 {
+    let p = spawn run_worker(s)
+    time.sleep(30)
+    p.stop()
+    assert_eq(off.receive_within(2_000).value() ?? "still on it", "off")
+  }
+
+  // Stopped as usual: by then it's off.
+  let r = queue.worker(s).start()?
+  r.stop()
+  assert_eq(off.receive_within(0).value() ?? "still on it", "off")
+}
+
 fn test_stopping_a_worker_that_waits() -> ! {
   // Idle, waiting for a push: the stop wakes it.
   let s = queue.memory()

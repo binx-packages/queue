@@ -3,6 +3,7 @@
   work beside it (stuck jobs, old ones, progress).
 */
 
+import process
 import time
 import flows.following.{follow_lost}
 import jobs.answers.{Progress}
@@ -34,6 +35,10 @@ fn fetch(w: Worker, q: Served, wake: Channel[Int], quit: Channel[Int]) {
             busy -= 1
           }
         }
+        if busy > 0 {
+          // Their time is over: this process stops, and they stop with it.
+          process.current().stop_with("the worker stopped")
+        }
         return
       }
       none -> {}
@@ -55,7 +60,7 @@ fn fetch(w: Worker, q: Served, wake: Channel[Int], quit: Channel[Int]) {
           busy += 1
           got += 1
           room -= 1
-          spawn attempt(w, j, done)
+          spawn attempt(w, j, done, process.current())
         }
         err(e) -> {
           print("queue: couldn't take jobs from `{name}`: {e.message}")

@@ -431,7 +431,7 @@ A busy customer's jobs never slow another database's, and a database that's down
 
 ## Stopping and crashes
 
-`running.stop()` stops the worker and the jobs it's running. Those jobs go back to waiting, and run again by any worker. `running.stop_gracefully(ms)` lets them finish first.
+`running.stop()` stops the worker and the jobs it's running. `running.stop_gracefully(ms)` lets them finish first, and stops those that are still running after `ms`. So does stopping the process that called `run()`, as a supervisor does. A job that was stopped is found like those of a program that crashed, below, and runs again by any worker.
 
 If the whole program stops (a crash, a deploy, a power cut), its running jobs are found once their time limit and a minute more have passed, and set to wait again (or dead, if that was their last try, and what waits for them goes on). So no job is ever stuck as "running". If the first worker was only slow, and says at last how its job went, that changes nothing: only the worker that has the job now can end it. The work itself may have been done twice then, as in any queue, so a job that charges a card should look first whether it did.
 

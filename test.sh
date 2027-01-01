@@ -29,7 +29,7 @@ until docker exec "$name" pg_isready -q -h 127.0.0.1 -U jobs 2>/dev/null; do
   i=$((i + 1)); [ "$i" -gt 120 ] && { docker logs "$name"; exit 1; }
   sleep 0.5
 done
-binx test --coverage --min 100 "$@"
+binx test --coverage --min 100 --timeout 60 "$@"
 [ "$#" -eq 0 ] || exit 0
 
 # The example compiles with this version of the package.

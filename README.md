@@ -472,6 +472,8 @@ fn test_my_store() -> ! {
 }
 ```
 
+It takes a few seconds, more on a server that's far or busy: run it with `binx test --timeout 60`, as a test has 10 seconds otherwise.
+
 `check_store` checks every rule the workers rely on: claiming in order, uniqueness, finishing, retrying, listing, rescuing stuck jobs, waking, and locks and counters. With those, it also checks groups, sequences, chains and batches from end to end, also when a worker is lost. A store that can't keep locks and counters can borrow them from another: `store.with_coord(other.coord ?? ...)`.
 
 ### Stores on a message broker

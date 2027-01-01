@@ -4,6 +4,7 @@
 
 import crypto
 import json
+import flows.groups.{no_group}
 import jobs.jobs.{Job, decode, encode, listed}
 import jobs.managing.{push, push_all}
 import stores.stores.{Coord, Store, need_coord}
@@ -69,6 +70,9 @@ type Batch {
   // Pushes the batch: its id.
   fn dispatch(self, s: Store) -> String! {
     let c = need_coord(s, "a batch")?
+    for j in self.jobs {
+      no_group(j, "a batch")?
+    }
     let id = crypto.random_bytes(8).hex()
     let info = BatchInfo(id, self.name, self.jobs.len(), self.allow_failures,
       encoded(self.then_job), encoded(self.catch_job), encoded(self.finally_job))

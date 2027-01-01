@@ -12,8 +12,8 @@ extend Store {
   /*
     The same store, with what jobs carry encrypted (AES-256-GCM) with
     `key` (32 bytes) before it's stored, and opened when it's read back:
-    payloads, the jobs a chain will push next, payloads gathered for a
-    group, and the results jobs save. Queue names, kinds, unique keys and
+    payloads, the jobs that a chain, a batch or a workflow will push later,
+    payloads gathered for a group, and the results jobs save. Queue names, kinds, unique keys and
     errors stay readable, for the dashboard and for finding jobs.
 
     Call it last: `queue.on_postgres(url)?.with_coord(redis_coord).encrypted(key)?`.
@@ -102,16 +102,16 @@ extend Store {
           }
           out
         }
-        // Of the values, only a group's payloads are what jobs carry.
+        // The other values are counters and lists of names.
         let set = c.set
         let get = c.get
         sc.set = fn(k: String, value: String, ms: Int) -> ! {
-          set(k, if k.starts_with(GROUP_TAKEN) { seal(key, value) } else { value }, ms)
+          set(k, if holds_jobs(k) { seal(key, value) } else { value }, ms)
         }
         sc.get = fn(k: String) -> String?! {
           match get(k)? {
             none -> none
-            some(v) -> if k.starts_with(GROUP_TAKEN) { unseal(key, v)? } else { v }
+            some(v) -> if holds_jobs(k) { unseal(key, v)? } else { v }
           }
         }
         s.coord = sc
@@ -127,9 +127,19 @@ private fn seal(key: Bytes, text: String) -> String {
   "enc1:" + base64.encode(nonce + sealed)
 }
 
-// What a job carries in its meta: the rest of its chain, and the payloads of a
-// group's job.
-let SEALED_META = ["chain", "group_items"]
+// What a job carries in its meta: the rest of its chain, the job for when that
+// fails, and the payloads of a group's job.
+let SEALED_META = ["chain", "chain_failure", "group_items"]
+
+// Does the store keep jobs, or what they carry, at `k`? A group's payloads, what a
+// batch pushes at its end, and the later steps of a workflow.
+private fn holds_jobs(k: String) -> Bool {
+  if k.starts_with("binx.batch:") {
+    // `binx.batch:ID` alone: what follows the ID are counters.
+    return not k.slice("binx.batch:".len(), k.len()).contains(":")
+  }
+  k.starts_with(GROUP_TAKEN) or (k.starts_with("binx.wf:") and k.contains(":job:"))
+}
 
 // A job with its payload, its chain and its group's payloads sealed.
 private fn seal_job(key: Bytes, j: Job) -> Job {

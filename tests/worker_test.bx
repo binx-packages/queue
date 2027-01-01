@@ -503,6 +503,20 @@ fn test_workflows() -> ! {
 
 // ------------------------------------------------------------ groups, sequences, overlapping
 
+// A batch with a grouped job waited for ever, and a chain ended after one.
+fn test_nothing_waits_for_a_grouped_job() -> ! {
+  let s = queue.memory()
+  let one = queue.job("digest", "a").grouped("k", 0, 10)
+  let why = "it runs as one with others, so nothing can wait for it. Push it by itself"
+  let batch = queue.batch([one]).dispatch(s) catch e { e.message }
+  assert_eq(batch, "queue: a grouped job (`digest`) can't be in a batch: {why}")
+  let flow = queue.workflow().step("one", one, []).dispatch(s) catch e { e.message }
+  assert_eq(flow, "queue: a grouped job (`digest`) can't be in a workflow: {why}")
+  let chained = queue.chain([one, queue.job("digest", "b")]).first()
+  assert_eq(pushed_error(queue.push(s, chained)), "queue: a grouped job (`digest`) can't be in a chain: {why}")
+  assert_eq(queue.list(s, none, "", 10)?.len(), 0)
+}
+
 fn test_grouped_jobs_run_as_one() -> ! {
   let s = queue.memory()
   let w = queue.worker(s).handle("digest", recorder("digest"))

@@ -294,7 +294,7 @@ queue.job("notify", message).grouped("digest-{user}", 60_000, 100) // gathered, 
 
 - `without_overlapping(key)`: while a job of the key runs, the others wait (Laravel's `WithoutOverlapping`).
 - `in_sequence(key)`: one job of the key at a time, in the order they were pushed: a customer's orders, an account's ledger. When one ends for good, however that is, the next goes. A dead or cancelled one that's tried again (`queue.retry`) takes a new place, at the end, since the ones after it may have run.
-- `grouped(key, wait_ms, max)`: collected with the others of the key and run as one job, `wait_ms` after the first arrives or as soon as there are `max`. The handler gets a JSON list of their payloads: 100 notifications become one digest (Asynq's group aggregation). Every try of that job gets the same payloads, also after a crash.
+- `grouped(key, wait_ms, max)`: collected with the others of the key and run as one job, `wait_ms` after the first arrives or as soon as there are `max`. The handler gets a JSON list of their payloads: 100 notifications become one digest (Asynq's group aggregation). Every try of that job gets the same payloads, also after a crash. A grouped job can't be in a batch, a chain or a workflow: it runs as one with others, so nothing can wait for it.
 
 
 ## Middleware and events
@@ -385,7 +385,7 @@ queue.worker(jobs)
 let jobs = queue.on_postgres(url)?.encrypted(key)?      // key: 32 bytes, from your secrets
 ```
 
-What jobs carry is encrypted (AES-256-GCM) before it's stored, and opened when it's read back: payloads, the jobs a chain will push next, payloads gathered for a group, and the results jobs save. Queue names, kinds, unique keys and errors stay readable, for the dashboard and for finding jobs. Jobs pushed before encryption was turned on still open; a payload sealed with another key, or changed, fails with `Invalid`. Call it last, after `with_coord`.
+What jobs carry is encrypted (AES-256-GCM) before it's stored, and opened when it's read back: payloads, the jobs that a chain, a batch or a workflow will push later, payloads gathered for a group, and the results jobs save. Queue names, kinds, unique keys and errors stay readable, for the dashboard and for finding jobs. Jobs pushed before encryption was turned on still open; a payload sealed with another key, or changed, fails with `Invalid`. Call it last, after `with_coord`.
 
 
 ## The dashboard

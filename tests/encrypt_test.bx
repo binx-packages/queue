@@ -162,6 +162,36 @@ fn test_grouped_payloads_are_sealed_between_tries() -> ! {
   assert_eq(c.get("binx.group_taken:g:{id}")? ?? "gone", "gone")
 }
 
+// What waits to be pushed later is a whole job, with its payload: for a chain that
+// fails, at a batch's end, and the next steps of a workflow. They were stored as they
+// were.
+fn test_jobs_for_later_are_sealed() -> ! {
+  let raw = queue.memory()
+  let s = raw.encrypted(key_of(11))?
+  let c = raw.coord ?? panic("the memory store has locks and counters")
+  let log = recorder("enc.later")
+
+  let id = queue.push(s, queue.chain([queue.job("fails", "a")]).on_failure(queue.job("tell", "secret 1")).first())?
+  let kept = raw_of(raw, id)?.meta["chain_failure"] ?? ""
+  assert_eq(kept.starts_with("enc1:"), true)
+  assert_eq((raw_of(s, id)?.meta["chain_failure"] ?? "").contains("secret 1"), true)
+
+  let batch = queue.batch([queue.job("step", "b")]).then(queue.job("tell", "secret 2")).dispatch(s)?
+  assert_eq((c.get("binx.batch:{batch}")? ?? "").starts_with("enc1:"), true)
+  assert_eq(c.get("binx.batch:{batch}:pending")? ?? "", "1")
+
+  let flow = queue.workflow().step("one", queue.job("step", "c"), []).step("two", queue.job("tell", "secret 3"), ["one"]).dispatch(s)?
+  assert_eq((c.get("binx.wf:{flow}:job:two")? ?? "").starts_with("enc1:"), true)
+
+  let w = queue.worker(s).handle("tell", log).handle("step", fn(_j: queue.Job) -> ! {})
+    .handle("fails", fn(_j: queue.Job) -> ! { return queue.fail_now("no") })
+  let _ = w.drain()?
+  let said = seen("enc.later")
+  for n in 1..4 {
+    assert_eq(said.contains("secret {n}"), true)
+  }
+}
+
 // The features that need locks, and the jobs lost with their worker, on a store
 // that seals what jobs carry.
 fn test_the_flows_of_an_encrypted_store() -> ! {

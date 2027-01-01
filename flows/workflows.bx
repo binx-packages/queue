@@ -5,6 +5,7 @@
 import crypto
 import json
 import flows.batches.{BATCH_KEPT}
+import flows.groups.{no_group}
 import jobs.jobs.{Job, decode, encode, listed}
 import jobs.managing.{push, push_all}
 import stores.stores.{Store, need_coord}
@@ -43,6 +44,7 @@ type Workflow {
       names.push(st.name)
     }
     for st in self.steps {
+      no_group(st.job, "a workflow")?
       for a in st.after {
         if not listed(names, a) {
           return Invalid("queue: step `{st.name}` waits for `{a}`, which isn't a step")

@@ -10,6 +10,9 @@ import stores.stores.{Store, need_coord}
 // A grouped job: added to its group's list; the first one pushes the job
 // that runs them all, `wait_ms` later, and the `max`th runs them now.
 fn gather(s: Store, j: Job) -> Int! {
+  if j.meta.has("chain") or j.meta.has("chain_failure") {
+    no_group(j, "a chain")?
+  }
   let c = need_coord(s, "a grouped job")?
   let key = j.meta["group"] ?? ""
   let wait = (j.meta["group_wait"] ?? "0").to_int() ?? 0
@@ -32,6 +35,15 @@ fn gather(s: Store, j: Job) -> Int! {
     return ids[0]
   }
   0
+}
+
+// A grouped job ends as one with the others of its group, whoever pushed them, so
+// nothing can wait for it alone: a batch or a workflow would wait for ever, and a
+// chain would stop after it without a word.
+fn no_group(j: Job, waits: String) -> ! {
+  if j.meta.has("group") {
+    return Invalid("queue: a grouped job (`{j.kind}`) can't be in {waits}: it runs as one with others, so nothing can wait for it. Push it by itself")
+  }
 }
 
 /*

@@ -4,8 +4,10 @@
 */
 
 import cron
+import crypto
 import time
-import jobs.jobs.{Job}
+import flows.chains.{without_when}
+import jobs.jobs.{Job, encode}
 import jobs.managing.{push}
 import stores.stores.{Store}
 import workers.workers.{Worker}
@@ -20,8 +22,7 @@ type Scheduled {
 // number of workers.
 fn schedule(w: Worker, s: Scheduled) {
   // The minute the worker starts in still counts; what came before doesn't.
-  let start = time.now()
-  var last = time.from_unix(start.unix() - start.unix() % 60 - 1)
+  var last = before_minute(time.now())
   while true {
     let now = time.now().in_zone(w.zone)
     last = tick(w.store, s, now, last)
@@ -41,21 +42,39 @@ fn schedule(w: Worker, s: Scheduled) {
 // How long after a push that failed (the store is away) a schedule tries again.
 let PUSH_AGAIN_MS = 5000
 
+// A clock put back by more than this was wrong before: its schedules begin anew,
+// as in the cron package. By less, as on the nights the clocks change, a time
+// that was done isn't done again.
+let BACK_MS = 3 * 3600 * 1000
+
 // Pushes the job if one of its times came after `last`, up to `now`: once,
-// also when several did (the computer slept). The time is in the job's unique
-// key, so other workers pushing the same one add nothing (Laravel's
-// onOneServer). Gives the last time done.
+// also when several did (the computer slept). The time and what the job is are
+// in its unique key, so other workers pushing the same one add nothing. Gives
+// the last time done.
 fn tick(s: Store, sc: Scheduled, now: time.Time, last: time.Time) -> time.Time {
-  let due = sc.rule.previous(now.add(time.nanoseconds(1))) ?? last
-  if due.unix() <= last.unix() {
-    return last
+  // From the minute it is now, as a worker that starts.
+  let from = last.unix_ms() - now.unix_ms() > BACK_MS ? before_minute(now) : last
+  let due = sc.rule.previous(now.add(time.nanoseconds(1))) ?? from
+  if due.unix() <= from.unix() {
+    return from
   }
-  let j = sc.job.unique_for("binx.cron:{sc.job.kind}:{sc.job.queue}:{due.unix()}", 86_400_000)
+  let j = sc.job.unique_for("binx.cron:{sc.job.kind}:{sc.job.queue}:{due.unix()}:{mark_of(sc.job)}", 86_400_000)
   push(s, j) catch e {
     print("queue: couldn't push the scheduled `{sc.job.kind}` yet: {e.message}")
-    return last
+    return from
   }
   due
+}
+
+// The last moment before the minute of `t`.
+private fn before_minute(t: time.Time) -> time.Time {
+  time.from_unix(t.unix() - t.unix() % 60 - 1)
+}
+
+// What tells two schedules of one kind, queue and moment apart: a short digest of
+// all the job is, the same in every program that has the schedule.
+private fn mark_of(j: Job) -> String {
+  crypto.sha256(encode(without_when(j)).to_bytes()).hex().slice(0, 16)
 }
 
 // ================================================================ rules for those who don't read cron

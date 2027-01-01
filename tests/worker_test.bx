@@ -1070,6 +1070,75 @@ fn test_a_push_that_fails_is_tried_again() -> ! {
   assert_eq(queue.size(s, "default"), 1)
 }
 
+// Two reports due at the same moment, of one kind and in one queue: the second
+// was taken for the first, and lost.
+fn test_schedules_of_one_kind_due_together() -> ! {
+  let s = queue.memory()
+  let noon = at(2027, 1, 1, 12, 0)
+  let before = at(2027, 1, 1, 11, 59)
+  let reports = fn() -> List[queue.Scheduled]! {
+    let steps = fn(last: String) -> queue.Job {
+      queue.chain([queue.job("report", "all"), queue.job("send", last)]).on_failure(queue.job("tell", "Lea")).first()
+    }
+    queue.worker(s)
+      .every("0 * * * *", queue.job("report", "sales"))?
+      .every("0 * * * *", queue.job("report", "stock"))?
+      .every("0 * * * *", queue.job("report", "stock").in_sequence("reports"))?
+      .every("0 * * * *", steps("to Laval"))?
+      .every("0 * * * *", steps("to Gatineau"))?
+      .schedules
+  }
+
+  for sc in reports()? {
+    let _ = queue.tick(s, sc, noon, before)
+  }
+  assert_eq(queue.size(s, "default"), 5)
+
+  // A chain put together by hand, with a text that isn't a job.
+  var by_hand = queue.job("report", "sales")
+  by_hand.meta["chain_failure"] = "x"
+  let _ = queue.tick(s, queue.worker(s).every("0 * * * *", by_hand)?.schedules[0], noon, before)
+  assert_eq(queue.size(s, "default"), 6)
+
+  // Another worker has the same ones, made while a request was traced: nothing
+  // more.
+  process.put("observe.trace", "0af7651916cd43dd8448eb211c80319c")
+  process.put("observe.span", "b7ad6b7169203331")
+  for sc in reports()? {
+    let _ = queue.tick(s, sc, noon, before)
+  }
+  assert_eq(queue.size(s, "default"), 6)
+}
+
+// A clock that was a day ahead for one look at it, and was put right: nothing
+// was pushed until the true time had passed the wrong one.
+fn test_a_schedule_after_the_clock_was_ahead() -> ! {
+  let s = queue.memory()
+  let sc = queue.worker(s).every("0 * * * *", queue.job("sync", ""))?.schedules[0]
+  let noon = at(2027, 1, 20, 12, 0)
+  var last = queue.tick(s, sc, noon, noon.add_minutes(-1))
+  last = queue.tick(s, sc, noon.add_days(1).add_minutes(1), last)
+  assert_eq(last.unix(), noon.add_days(1).unix())
+  assert_eq(queue.size(s, "default"), 2)
+
+  // Right again: 13:00 to 17:00, and 12:00 isn't pushed a second time.
+  for minutes in 2..301 {
+    last = queue.tick(s, sc, noon.add_minutes(minutes), last)
+  }
+  assert_eq(queue.size(s, "default"), 7)
+  assert_eq(last.unix(), at(2027, 1, 20, 17, 0).unix())
+
+  // Put right at the very minute of a run.
+  let later = queue.tick(s, sc, at(2027, 1, 20, 18, 0).add_seconds(40), noon.add_days(1))
+  assert_eq(later.unix(), at(2027, 1, 20, 18, 0).unix())
+  assert_eq(queue.size(s, "default"), 8)
+
+  // Back by less than 3 hours: no moment has a second run.
+  let ahead = at(2027, 1, 20, 20, 0)
+  assert_eq(queue.tick(s, sc, at(2027, 1, 20, 19, 0), ahead).unix(), ahead.unix())
+  assert_eq(queue.size(s, "default"), 8)
+}
+
 fn test_schedules_read_in_a_zone() -> ! {
   let montreal = time.zone("America/Montreal")
   let w = queue.worker(queue.memory()).every("0 9 * * *", queue.job("report", "")).in_zone(montreal)

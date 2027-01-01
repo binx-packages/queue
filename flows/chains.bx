@@ -78,3 +78,29 @@ fn next_in_chain(meta: Map[String, String]) -> Job? {
   }
   next
 }
+
+// The job and those of its chain without what differs from one program to
+// another that make the same one: the trace of the request that made it, and the
+// moments counted from then.
+fn without_when(j: Job) -> Job {
+  var x = j
+  x.trace = ""
+  x.at_ms = 0
+  x.retry_until_ms = 0
+
+  let chained: List[String]? = json.decode(j.meta["chain"] ?? "")
+  match chained {
+    some(texts) -> x.meta["chain"] = json.encode(texts.map(text_without_when))
+    none -> {}
+  }
+  match j.meta["chain_failure"] {
+    some(text) -> x.meta["chain_failure"] = text_without_when(text)
+    none -> {}
+  }
+  x
+}
+
+private fn text_without_when(text: String) -> String {
+  let j = decode(text) catch _ { return text }
+  encode(without_when(j))
+}

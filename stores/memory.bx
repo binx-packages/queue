@@ -49,6 +49,7 @@ fn memory() -> Store {
     },
     c,
     fn() {},
+    fn() -> List[Job]! { ask_jobs(box, fn(m: Mem, r: Channel[List[Job]]) -> Mem { m.lost(r) }) },
   )
 }
 
@@ -141,7 +142,7 @@ type Rec {
   run_at: Int
   inserted: Int
   started: Int
-  finished: Int
+  finished: Int          // 0 for a dead one that `lost` has still to give
   last_error: String
   result: String
   progress: String
@@ -412,7 +413,7 @@ type Mem {
         x.last_error = "its worker stopped while running it"
         if x.job.attempt >= x.job.max_attempts {
           x.state = stores.Dead
-          x.finished = now
+          x.finished = 0
         } else {
           x.state = stores.Ready
           x.run_at = now
@@ -422,6 +423,22 @@ type Mem {
       }
     }
     r.send(n)
+    m
+  }
+
+  // The dead ones that `rescue` found, each given once.
+  fn lost(self, r: Channel[List[Job]]) -> Mem {
+    var m = self
+    var out: List[Job] = []
+    for rec in m.jobs.values() {
+      if rec.state == stores.Dead and rec.finished == 0 {
+        var x = rec
+        x.finished = time.now().unix_ms()
+        m.jobs[rec.job.id] = x
+        out.push(rec.job)
+      }
+    }
+    r.send(out)
     m
   }
 

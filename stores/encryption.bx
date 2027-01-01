@@ -69,6 +69,15 @@ extend Store {
       opened
     }
 
+    match self.lost {
+      none -> {}
+      some(lost) -> {
+        // One that doesn't open is given as it is: what follows a job is told by
+        // what isn't sealed.
+        s.lost = fn() -> List[Job]! { lost()?.map(fn(j) => unseal_job(key, j) ?? j) }
+      }
+    }
+
     match self.coord {
       none -> {}
       some(c) -> {

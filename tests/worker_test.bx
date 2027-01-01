@@ -1315,6 +1315,8 @@ fn broken(what: String) -> queue.Store {
     }
   } else if what == "keep_pruned" {
     s.prune = fn(_ms: Int) -> Int! { 5 }
+  } else if what == "no_lost" {
+    s.lost = none
   } else {
     s.find = fn(id: Int) -> queue.Stored?! {
       match find(id)? {
@@ -1344,4 +1346,229 @@ fn test_check_store_finds_mistakes() -> ! {
   assert_eq(store_error(broken("payload")), "queue store check: its payload: got changed, expected héllo, Montréal")
   assert_eq(store_error(broken("keep_deleted")), "queue store check: a deleted job was still found")
   assert_eq(store_error(broken("keep_pruned")), "queue store check: a pruned job was still found")
+
+  // What the jobs do together: every difference is named.
+  let without_lost = store_error(broken("no_lost")).split("\n")
+  assert_eq(without_lost[0], "queue store check: the store needs `lost`, for what follows the jobs whose worker stopped")
+  assert_eq(without_lost[1], "queue store check: a sequence goes on after a job lost with its worker: got , expected two")
+  match queue.check_broker(broken("no_lost")) {
+    ok -> panic("a broker without `lost` passed")
+    err(e) -> assert_eq(e.message, without_lost[0])
+  }
+}
+
+// A store made by a package from before `lost` is still one.
+fn test_a_store_made_before_lost() -> ! {
+  let m = queue.memory()
+  let s = queue.Store("older", m.push, m.claim, m.finish, m.touch, m.find, m.list, m.change, m.clear, m.counts,
+    m.rescue, m.prune, m.wake, m.coord, m.close)
+  let _ = queue.push(s, in_order("one"))?
+  assert_eq(ran_now(s)?, "one")
+}
+
+// ================================================================ what follows a job, when something fails
+
+// Runs what's due, and gives the payloads in the order they ran: "one two".
+fn ran_now(s: queue.Store) -> String! {
+  let ran: Channel[String] = channel()
+  let w = queue.worker(s).handle("step", fn(j: queue.Job) -> ! {
+    if j.payload == "bad" {
+      return queue.fail_now("bad")
+    }
+    ran.send(j.payload)
+  })
+  let _ = w.drain()?
+  ran.close()
+  var out: List[String] = []
+  for x in ran {
+    out.push(x)
+  }
+  out.join(" ")
+}
+
+fn in_order(payload: String) -> queue.Job {
+  queue.job("step", payload).in_sequence("ledger")
+}
+
+// A push that the store refused had taken a place, and the next waited for it.
+fn test_a_sequence_goes_on_after_a_push_that_failed() -> ! {
+  let s = queue.memory()
+  var away = s
+  away.push = fn(_jobs: List[queue.Job]) -> List[Int]! { Unavailable("the store is away") }
+  match queue.push(away, in_order("one")) {
+    ok(_) -> panic("it was pushed")
+    err(e) -> assert_eq(e.message, "the store is away")
+  }
+
+  let _ = queue.push(s, in_order("two"))?
+  assert_eq(ran_now(s)?, "two")
+}
+
+// A store that can't look a job up is taken to have added it.
+fn test_a_unique_job_in_sequence_on_a_store_that_cant_find_jobs() -> ! {
+  var s = queue.memory()
+  s.find = fn(_id: Int) -> queue.Stored?! { Unavailable("no table of jobs") }
+  let _ = queue.push(s, in_order("one").unique_by("one"))?
+  let _ = queue.push(s, in_order("two"))?
+  assert_eq(ran_now(s)?, "one two")
+
+  // One that ended, and was removed, before it's looked up.
+  s.find = fn(_id: Int) -> queue.Stored?! { none }
+  let _ = queue.push(s, in_order("three").unique_by("three"))?
+  let _ = queue.push(s, in_order("four"))?
+  assert_eq(ran_now(s)?, "three four")
+}
+
+// A job that had ended, cancelled again while it waits for its new turn, or
+// tried more than once in it.
+fn test_a_job_in_sequence_with_a_second_life() -> ! {
+  let s = queue.memory()
+  let first = queue.push(s, in_order("one").delay(3_600_000))?
+  let second = queue.push(s, in_order("two"))?
+  for _ in 0..2 {
+    assert_eq(queue.cancel(s, second)?, true)
+    assert_eq(queue.retry(s, second)?, true)
+  }
+  assert_eq(queue.cancel(s, first)?, true)
+
+  let ran: Channel[String] = channel()
+  let w = queue.worker(s).handle("step", fn(j: queue.Job) -> ! {
+    ran.send("{j.payload} {j.attempt}")
+    if j.attempt == 1 {
+      return queue.release(0)
+    }
+  })
+  let _ = w.drain()?
+  assert_eq(ran.receive_within(0).value() ?? "", "two 1")
+  assert_eq(ran.receive_within(0).value() ?? "", "two 2")
+  assert_eq((queue.find(s, second)? ?? panic("no job")).state, queue.Done)
+  assert_eq(queue.retry(s, 999)?, false)
+}
+
+// Sequences and batches begun with an earlier version, which kept less.
+fn test_sequences_and_batches_begun_earlier_go_on() -> ! {
+  let s = queue.memory()
+  let c = s.coord ?? panic("no coord")
+
+  // Two of three had ended; the third waits.
+  let _ = c.add("binx.seq:ledger:pushed", 3, 0)?
+  let _ = c.add("binx.seq:ledger:done", 2, 0)?
+  var third = in_order("three")
+  third.meta["sequence_n"] = "3"
+  let _ = s.push([third])?
+  let _ = queue.push(s, in_order("four"))?
+  assert_eq(ran_now(s)?, "three four")
+
+  // One counted too many times (a retry did that): more ended than pushed.
+  let _ = c.add("binx.seq:ledger:done", 3, 0)?
+  let _ = queue.push(s, in_order("five"))?
+  let _ = queue.push(s, in_order("six"))?
+  assert_eq(ran_now(s)?, "five six")
+
+  // A failure counted without a mark of its own.
+  let id = queue.batch([queue.job("step", "bad"), queue.job("step", "late").delay(3_600_000)]).dispatch(s)?
+  assert_eq(ran_now(s)?, "")
+  let failed = (queue.batch_status(s, id)? ?? panic("no batch")).failed_ids[0]
+  c.forget("binx.batch:{id}:failed:{failed}")?
+  assert_eq(queue.retry(s, failed)?, true)
+  let b = queue.batch_status(s, id)? ?? panic("no batch")
+  assert_eq("{b.pending} {b.failed} {b.failed_ids.len()}", "2 0 0")
+}
+
+// A retry that the store refuses leaves the batch as it was.
+fn test_a_retry_that_fails_leaves_its_batch() -> ! {
+  let s = queue.memory()
+  let c = s.coord ?? panic("no coord")
+  let id = queue.batch([queue.job("step", "bad"), queue.job("step", "late").delay(3_600_000)]).dispatch(s)?
+  assert_eq(ran_now(s)?, "")
+  let bad = (queue.batch_status(s, id)? ?? panic("no batch")).failed_ids[0]
+  let standing = fn() -> String! {
+    let b = queue.batch_status(s, id)? ?? panic("no batch")
+    "pending {b.pending}, failed {b.failed}"
+  }
+
+  var away = s
+  away.change = fn(_id: Int, _what: queue.Change) -> Bool! { Unavailable("the store is away") }
+  match queue.retry(away, bad) {
+    ok(_) -> panic("it was tried again")
+    err(e) -> assert_eq(e.message, "the store is away")
+  }
+  assert_eq(standing()?, "pending 1, failed 1")
+
+  // Deleted by another program at that moment.
+  away.change = fn(_id: Int, _what: queue.Change) -> Bool! { false }
+  assert_eq(queue.retry(away, bad)?, false)
+  assert_eq(standing()?, "pending 1, failed 1")
+
+  // Being tried again by another program.
+  let _ = c.lock("binx.batch:{id}:retry:{bad}", 60_000)?
+  assert_eq(queue.retry(s, bad)?, false)
+  c.unlock("binx.batch:{id}:retry:{bad}")?
+  assert_eq(queue.retry(s, bad)?, true)
+  assert_eq(standing()?, "pending 2, failed 0")
+
+  // Waiting now: there's nothing to try again.
+  assert_eq(queue.retry(s, bad)?, false)
+
+  // Cancelled and tried again past the batch, by a program that uses the store
+  // itself: the batch waits for it all along, and its failure counts once.
+  assert_eq(s.change(bad, queue.Cancel)?, true)
+  assert_eq(queue.retry(s, bad)?, true)
+  assert_eq(standing()?, "pending 2, failed 0")
+  for _ in 0..2 {
+    assert_eq(ran_now(s)?, "")
+    assert_eq(standing()?, "pending 1, failed 1")
+    assert_eq(s.change(bad, queue.Retry)?, true)
+  }
+}
+
+// A batch that's over stays so: a job of it that's tried again runs on its own.
+fn test_a_batch_that_is_over_stays_so() -> ! {
+  let s = queue.memory()
+  let id = queue.batch([queue.job("step", "bad")]).finally(queue.job("step", "over")).dispatch(s)?
+  assert_eq(ran_now(s)?, "over")
+  let bad = (queue.batch_status(s, id)? ?? panic("no batch")).failed_ids[0]
+  assert_eq(queue.retry(s, bad)?, true)
+  assert_eq(ran_now(s)?, "")
+  let b = queue.batch_status(s, id)? ?? panic("no batch")
+  assert_eq("{b.pending} {b.failed} {b.finished}", "0 1 true")
+}
+
+// Looking for the jobs lost with their worker fails, or what follows them does:
+// it's said, and the work goes on.
+fn test_a_store_that_cant_give_its_lost_jobs() -> ! {
+  var s = queue.memory()
+  let _ = queue.push(s, queue.job("step", "one"))?
+  s.lost = fn() -> List[queue.Job]! { Unavailable("the store is away") }
+  assert_eq(ran_now(s)?, "one")
+
+  // Given once, with a batch that can't be counted.
+  var gone = queue.job("step", "x")
+  gone.meta["batch"] = "b1"
+  let given: Channel[List[queue.Job]] = channel()
+  given.send([gone])
+  s.coord = none
+  s.lost = fn() -> List[queue.Job]! { given.receive_within(0).value() ?? [] }
+  let _ = queue.push(s, queue.job("step", "two"))?
+  assert_eq(ran_now(s)?, "two")
+
+  // A store that has none to give.
+  s.lost = none
+  let _ = queue.push(s, queue.job("step", "three"))?
+  assert_eq(ran_now(s)?, "three")
+}
+
+// A job that took too long was given to another worker, and its first one says
+// at last how it went: what follows it is the second's to push.
+fn test_a_late_worker_pushes_nothing() -> ! {
+  let s = queue.memory()
+  let id = queue.push(s, queue.chain([queue.job("slow", "").with_timeout(5_000), queue.job("step", "next")]).first())?
+  var late = s
+  late.finish = fn(_j: queue.Job, _f: queue.Finish) -> ! {
+    // Meanwhile it was found, and taken by another.
+  }
+  let w = queue.worker(late).handle("slow", fn(_j: queue.Job) -> ! {})
+  let _ = w.drain()?
+  assert_eq((queue.find(s, id)? ?? panic("no job")).state, queue.InProgress)
+  assert_eq(queue.size(s, "default")?, 0)
 }

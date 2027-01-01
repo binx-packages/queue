@@ -1,36 +1,101 @@
 /*
   Sequences: jobs of one key, one at a time, in the order they were pushed.
+
+  Each job gets the next place (1, 2, 3...) when it's pushed. The coordinator
+  keeps, for each key:
+
+    pushed       the last place given
+    done         every place up to this one has ended; the next one may run
+    ended:<n>    place n ended before one in front of it: `done` passes over
+                 it later
+    place:<id>   the new place of a job that had ended, and is tried again
 */
 
-import flows.batches.{number_of}
+import flows.batches.{has_value, number_of}
 import jobs.jobs.{Job}
-import stores.stores.{Store, need_coord}
+import stores.stores.{Coord, Store, need_coord}
 
-// Whether a job in sequence may run now: every job of its key pushed
-// before it has ended.
+// The next place of the sequence `key`, for a job about to be pushed.
+fn next_place(s: Store, key: String) -> Int! {
+  let c = need_coord(s, "a job in sequence")?
+  c.add("binx.seq:{key}:pushed", 1, 0)
+}
+
+// Whether a job in sequence may run now: every place before its own has
+// ended. One that had ended (dead, cancelled) and is tried again has lost its
+// place, as others may have run since: it gets a new one, at the end.
 fn sequence_turn(s: Store, j: Job) -> Bool! {
   let key = j.meta["sequence"] ?? ""
   if key == "" {
     return true
   }
-  let n = (j.meta["sequence_n"] ?? "0").to_int() ?? 0
   let c = need_coord(s, "a job in sequence")?
-  let get = c.get
-  let done = number_of(get("binx.seq:{key}:done")?)
-  n <= done + 1
+  let done = pass_ended(c, key)?
+  var place = place_in(j.meta)
+  if place <= done {
+    place = new_place(c, key, j.id, done)?
+  }
+  place == done + 1
 }
 
-// A job of a sequence ended for good: the next may go. Once per job.
-fn sequence_moves_on(s: Store, meta: Map[String, String]) {
+/*
+  A job of a sequence ended for good: the next may go. Said twice, it counts
+  once. `id` is 0 for a place that no job took.
+*/
+fn sequence_ended(s: Store, id: Int, meta: Map[String, String]) -> ! {
   let key = meta["sequence"] ?? ""
   if key == "" {
     return
   }
-  match s.coord {
-    none -> {}
-    some(c) -> {
-      let add = c.add
-      add("binx.seq:{key}:done", 1, 0) catch _ {}
+  let c = need_coord(s, "a job in sequence")?
+  let done = number_of(c.get("binx.seq:{key}:done")?)
+  var place = place_in(meta)
+  if place <= done or has_value(c.get("binx.seq:{key}:ended:{place}")?) {
+    // It had ended before, so it ran in a new place, if it ran.
+    place = number_of(c.get("binx.seq:{key}:place:{id}")?)
+    if place <= done {
+      return
     }
+    c.forget("binx.seq:{key}:place:{id}")?
   }
+  let _ = c.lock("binx.seq:{key}:ended:{place}", 0)?
+  let _ = pass_ended(c, key)?
+}
+
+private fn place_in(meta: Map[String, String]) -> Int {
+  number_of(meta["sequence_n"])
+}
+
+/*
+  The last place that ended with every one before it, after passing over those
+  that ended meanwhile. One process at a time does that; another that comes
+  then gets the old number, and its job looks again in a moment.
+*/
+private fn pass_ended(c: Coord, key: String) -> Int! {
+  let before = number_of(c.get("binx.seq:{key}:done")?)
+  if not has_value(c.get("binx.seq:{key}:ended:{before + 1}")?) or not c.lock("binx.seq:{key}:passing", 60_000)? {
+    return before
+  }
+
+  // Read again: another process may have passed some just before.
+  var done = number_of(c.get("binx.seq:{key}:done")?)
+  while has_value(c.get("binx.seq:{key}:ended:{done + 1}")?) {
+    done = c.add("binx.seq:{key}:done", 1, 0)?
+    c.forget("binx.seq:{key}:ended:{done}")?
+  }
+  c.unlock("binx.seq:{key}:passing")?
+  done
+}
+
+private fn new_place(c: Coord, key: String, id: Int, done: Int) -> Int! {
+  let given = number_of(c.get("binx.seq:{key}:place:{id}")?)
+  if given > done {
+    return given
+  }
+  var place = c.add("binx.seq:{key}:pushed", 1, 0)?
+  if place <= done {
+    place = c.add("binx.seq:{key}:pushed", done + 1 - place, 0)?
+  }
+  c.set("binx.seq:{key}:place:{id}", "{place}", 0)?
+  place
 }

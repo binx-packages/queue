@@ -36,6 +36,9 @@ import stores.encryption
               one of these queues, or none: workers then look on a timer
     coord     locks and counters (see Coord), if the store can keep them
     close     lets go of the store's connections
+    lost      the jobs found dead because their worker stopped in their last
+              try, each given once: what follows them (a sequence, a batch)
+              is still to be done. A store that leaves it out has none
 
   Each backend's tests run the same checks (`queue.check_store(s)`), so
   every store behaves the same.
@@ -56,6 +59,7 @@ type Store {
   wake: fn(List[String]) -> Wake?!
   coord: Coord?
   close: fn()
+  lost: (fn() -> List[Job]!)? = none
 
   // The same store, keeping locks and counters in `c` (a Redis, a
   // database), for the features that need them on a store that can't.

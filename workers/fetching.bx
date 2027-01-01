@@ -4,6 +4,7 @@
 */
 
 import time
+import flows.following.{follow_lost}
 import jobs.answers.{Progress}
 import jobs.jobs.{listed}
 import jobs.managing.{paused}
@@ -127,7 +128,7 @@ fn forward(names: Channel[String], queues: List[Served], wakes: List[Channel[Int
 }
 
 // Every minute: jobs whose worker stopped answering are tried again (or set
-// aside), and old done jobs are removed.
+// aside, and what follows them goes on), and old done jobs are removed.
 fn housekeeping(w: Worker) {
   let rescue = w.store.rescue
   let prune = w.store.prune
@@ -135,6 +136,7 @@ fn housekeeping(w: Worker) {
     rescue(60_000) catch e {
       print("queue: couldn't rescue stuck jobs: {e.message}")
     }
+    let _ = follow_lost(w.store)
     prune(w.keep_done_ms) catch e {
       print("queue: couldn't remove old jobs: {e.message}")
     }

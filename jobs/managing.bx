@@ -3,10 +3,13 @@
   cancelling and deleting them, counting them, pausing their queue.
 */
 
+import crypto
+import flows.batches.{batch_again, batch_step}
+import flows.following.{follow_up, not_followed}
 import flows.groups.{gather}
-import flows.sequences.{sequence_moves_on}
+import flows.sequences.{next_place, sequence_ended}
 import jobs.jobs.{Job, check}
-import stores.stores.{State, Store, Stored, need_coord}
+import stores.stores.{Change, State, Store, Stored, need_coord}
 
 /*
   Pushes `j` to the store: its id. A unique job already waiting gives the
@@ -37,10 +40,11 @@ fn push_all(s: Store, jobs: List[Job]) -> List[Int]! {
     } else {
       var x = j
       if j.meta.has("sequence") {
-        let c = need_coord(s, "a job in sequence")?
-        let add = c.add
-        let n = add("binx.seq:{j.meta["sequence"] ?? ""}:pushed", 1, 0)?
-        x.meta["sequence_n"] = "{n}"
+        x.meta["sequence_n"] = "{next_place(s, j.meta["sequence"] ?? "")?}"
+      }
+      if (j.unique_key ?? "") != "" and (j.meta.has("sequence") or j.meta.has("batch")) {
+        // To tell it from the job that may hold its key.
+        x.meta["push"] = crypto.random_bytes(8).hex()
       }
       plain.push(x)
       at.push(i)
@@ -50,14 +54,45 @@ fn push_all(s: Store, jobs: List[Job]) -> List[Int]! {
 
   if plain.len() > 0 {
     let push = s.push
-    let got = push(plain)?
+    let got = push(plain) catch e {
+      // Nobody waits for the places they had.
+      for j in plain {
+        sequence_ended(s, 0, j.meta) catch _ {}
+      }
+      return e
+    }
     var k = 0
     while k < got.len() {
       ids[at[k]] = got[k]
+      if not was_added(s, plain[k], got[k]) {
+        // Its sequence and its batch don't wait for it.
+        sequence_ended(s, 0, plain[k].meta)?
+        let batch = plain[k].meta["batch"] ?? ""
+        if batch != "" {
+          batch_step(s, batch, 0, true)?
+        }
+      }
       k += 1
     }
   }
   ids
+}
+
+// Whether `j`, just pushed, was added as job `id`: false when another job held
+// its unique key. Only asked for a job that others wait for. A store that can't
+// find jobs is taken to have added it.
+private fn was_added(s: Store, j: Job, id: Int) -> Bool {
+  match j.meta["push"] {
+    none -> true
+    some(token) -> match find(s, id) {
+      // Not there: done and removed already, if it had an id.
+      ok(found) -> match found {
+        some(st) -> (st.meta["push"] ?? "") == token
+        none -> id != 0
+      }
+      err(_) -> true
+    }
+  }
 }
 
 // One job, as the store keeps it: none if there's no such job.
@@ -79,10 +114,38 @@ fn dead(s: Store, n: Int) -> List[Stored]! {
 }
 
 // Runs a dead or cancelled job again, from its first try: whether it was
-// one.
+// one. Its batch, if it isn't over, waits for it again; in a sequence, it
+// takes its place at the end.
 fn retry(s: Store, id: Int) -> Bool! {
   let change = s.change
-  change(id, stores.Retry)
+  let batch = match find(s, id) catch _ { none } {
+    some(st) -> st.state == stores.Dead or st.state == stores.Cancelled ? st.meta["batch"] ?? "" : ""
+    none -> ""
+  }
+  if batch == "" {
+    return change(id, stores.Retry)
+  }
+
+  // The batch first, as the job may end at once; one at a time, so that it's
+  // told once.
+  let c = need_coord(s, "a batch")?
+  let turn = "binx.batch:{batch}:retry:{id}"
+  if not c.lock(turn, 60_000)? {
+    return false
+  }
+  let told = batch_again(s, batch, id)?
+  let done = change(id, stores.Retry) catch e {
+    if told {
+      batch_step(s, batch, id, false) catch _ {}
+    }
+    c.unlock(turn) catch _ {}
+    return e
+  }
+  if told and not done {
+    batch_step(s, batch, id, false)?
+  }
+  c.unlock(turn)?
+  done
 }
 
 // Retries every dead job of a queue ("" for all): how many.
@@ -96,31 +159,29 @@ fn retry_all(s: Store, queue_name: String) -> Int! {
   n
 }
 
-// Cancels a job that waits: whether it was waiting. One in a sequence
-// lets the next go.
+// Cancels a job that waits: whether it was waiting. For what follows it, it
+// failed: its sequence goes on, its chain's `on_failure` is pushed, and its
+// batch counts it.
 fn cancel(s: Store, id: Int) -> Bool! {
-  let found = find(s, id)?
-  let change = s.change
-  let done = change(id, stores.Cancel)?
-  if done {
-    match found {
-      some(st) -> sequence_moves_on(s, st.meta)
-      none -> {}
-    }
-  }
-  done
+  take_out(s, id, stores.Cancel)
 }
 
-// Deletes a job that isn't running: whether there was one.
+// Deletes a job that isn't running: whether there was one. One that waited
+// failed for what follows it, as with `cancel`.
 fn delete(s: Store, id: Int) -> Bool! {
+  take_out(s, id, stores.Delete)
+}
+
+private fn take_out(s: Store, id: Int, what: Change) -> Bool! {
   let found = find(s, id)?
   let change = s.change
-  let done = change(id, stores.Delete)?
+  let done = change(id, what)?
   if done {
     match found {
       some(st) -> {
         if st.state == stores.Ready {
-          sequence_moves_on(s, st.meta)
+          // It's done, whatever becomes of the rest: a failure is printed.
+          follow_up(s, id, st.meta, false) catch e { not_followed(id, e) }
         }
       }
       none -> {}
@@ -131,7 +192,9 @@ fn delete(s: Store, id: Int) -> Bool! {
 
 // Removes a queue's jobs ("" for every queue) in a state (none for every
 // state but InProgress): how many. `queue.clear(store, "emails",
-// queue.Dead)` empties the dead jobs of "emails".
+// queue.Dead)` empties the dead jobs of "emails". Nothing is told of it: a
+// sequence, chain or batch that waited for one of them waits on, so `cancel`
+// or `delete` those.
 fn clear(s: Store, queue_name: String, state: State?) -> Int! {
   let clear = s.clear
   clear(queue_name, state)

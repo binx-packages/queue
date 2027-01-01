@@ -53,8 +53,8 @@ fn chain(jobs: List[Job]) -> Chain {
 }
 
 // After a job is done: the next of its chain, carrying the rest.
-fn next_in_chain(j: Job) -> Job? {
-  let rest_read: List[String]? = json.decode(j.meta["chain"] ?? "")
+fn next_in_chain(meta: Map[String, String]) -> Job? {
+  let rest_read: List[String]? = json.decode(meta["chain"] ?? "")
   let rest = rest_read ?? []
   if rest.len() == 0 {
     return none
@@ -69,20 +69,12 @@ fn next_in_chain(j: Job) -> Job? {
   if more.len() > 0 {
     next.meta["chain"] = json.encode(more)
   }
-  if j.meta.has("chain_failure") {
-    next.meta["chain_failure"] = j.meta["chain_failure"] ?? ""
-  }
   // A chain inside a batch stays in it.
-  copy_meta(j, next, ["batch", "workflow", "workflow_step"])
-}
-
-private fn copy_meta(from: Job, to: Job, keys: List[String]) -> Job {
-  var out = to
-  for k in keys {
-    match from.meta[k] {
-      some(v) -> out.meta[k] = v
+  for name in ["chain_failure", "batch", "workflow", "workflow_step"] {
+    match meta[name] {
+      some(v) -> next.meta[name] = v
       none -> {}
     }
   }
-  out
+  next
 }

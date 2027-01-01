@@ -251,6 +251,8 @@ match queue.batch_status(jobs, id)? {
 queue.cancel_batch(jobs, id)?   // jobs not started yet are skipped
 ```
 
+Every job of the batch counts, however it ends. One that's cancelled or deleted by hand, or whose worker stopped in its last try, counts as failed. One that isn't added, as another job holds its unique key, counts as done. Trying a failed job again with `queue.retry` makes the batch wait for it again, unless the batch is over by then.
+
 
 ## Workflows
 
@@ -291,7 +293,7 @@ queue.job("notify", message).grouped("digest-{user}", 60_000, 100) // gathered, 
 ```
 
 - `without_overlapping(key)`: while a job of the key runs, the others wait (Laravel's `WithoutOverlapping`).
-- `in_sequence(key)`: one job of the key at a time, in the order they were pushed: a customer's orders, an account's ledger.
+- `in_sequence(key)`: one job of the key at a time, in the order they were pushed: a customer's orders, an account's ledger. When one ends for good, however that is, the next goes. A dead or cancelled one that's tried again (`queue.retry`) takes a new place, at the end, since the ones after it may have run.
 - `grouped(key, wait_ms, max)`: collected with the others of the key and run as one job, `wait_ms` after the first arrives or as soon as there are `max`. The handler gets a JSON list of their payloads: 100 notifications become one digest (Asynq's group aggregation).
 
 
@@ -347,6 +349,8 @@ queue.size(jobs, "emails")?                 // jobs waiting in a queue
 queue.pause(jobs, "emails")?                // workers stop taking its jobs
 queue.resume(jobs, "emails")?
 ```
+
+A job that's cancelled, or deleted while it waits, has failed for those that wait for it: its sequence goes on, its chain's `on_failure` is pushed, and its batch counts it. `clear` only removes: it doesn't look at each job, so a sequence, chain or batch that waited for one of them waits on. Cancel those jobs instead.
 
 
 ## Schedules
@@ -429,7 +433,7 @@ A busy customer's jobs never slow another database's, and a database that's down
 
 `running.stop()` stops the worker and the jobs it's running. Those jobs go back to waiting, and run again by any worker. `running.stop_gracefully(ms)` lets them finish first.
 
-If the whole program stops (a crash, a deploy, a power cut), its running jobs are found once their time limit and a minute more have passed, and set to wait again (or dead, if that was their last try). So no job is ever stuck as "running". If the first worker was only slow, and says at last how its job went, that changes nothing: only the worker that has the job now can end it. The work itself may have been done twice then, as in any queue, so a job that charges a card should look first whether it did.
+If the whole program stops (a crash, a deploy, a power cut), its running jobs are found once their time limit and a minute more have passed, and set to wait again (or dead, if that was their last try, and what waits for them goes on). So no job is ever stuck as "running". If the first worker was only slow, and says at last how its job went, that changes nothing: only the worker that has the job now can end it. The work itself may have been done twice then, as in any queue, so a job that charges a card should look first whether it did.
 
 
 ## Tracing
@@ -458,7 +462,7 @@ fn test_an_order_sends_a_receipt() -> ! {
 
 ## Writing a store
 
-A store is a value made of functions (`push`, `claim`, `finish`, `find`, `list`, `change`, `clear`, `counts`, `rescue`, `prune`, `wake`, `close`), plus locks and counters (`Coord`) if it can keep them: see `queue.Store` in [stores/stores.bx](stores/stores.bx). A backend package makes one, and proves it behaves like the others with one call in its tests:
+A store is a value made of functions (`push`, `claim`, `finish`, `find`, `list`, `change`, `clear`, `counts`, `rescue`, `prune`, `wake`, `close`, `lost`), plus locks and counters (`Coord`) if it can keep them: see `queue.Store` in [stores/stores.bx](stores/stores.bx). A backend package makes one, and proves it behaves like the others with one call in its tests:
 
 ```binx
 fn test_my_store() -> ! {
@@ -466,7 +470,7 @@ fn test_my_store() -> ! {
 }
 ```
 
-`check_store` checks every rule the workers rely on: claiming in order, uniqueness, finishing, retrying, listing, rescuing stuck jobs, waking, and locks and counters. A store that can't keep locks and counters can borrow them from another: `store.with_coord(other.coord ?? ...)`.
+`check_store` checks every rule the workers rely on: claiming in order, uniqueness, finishing, retrying, listing, rescuing stuck jobs, waking, and locks and counters. With those, it also checks sequences, chains and batches from end to end, also when a worker is lost. A store that can't keep locks and counters can borrow them from another: `store.with_coord(other.coord ?? ...)`.
 
 ### Stores on a message broker
 
@@ -476,7 +480,8 @@ A broker ([Amazon SQS](https://github.com/binx-packages/queue-sqs), [Beanstalkd]
 - each queue keeps its own jobs, and delays are kept;
 - a job tried again comes back after its wait, its attempt counted (or given back), its errors and meta kept;
 - done and dead jobs don't come back;
-- a job whose worker stopped is given again once its time limit is over: the broker's own visibility timeout or time-to-run does what `rescue` does on a database.
+- a job whose worker stopped is given again once its time limit is over: the broker's own visibility timeout or time-to-run does what `rescue` does on a database;
+- one whose worker stopped in its last try is dead, and `lost` gives it once, so that its sequence or batch goes on.
 
 What a broker can't do, its store answers with Unavailable, and its guide says so: looking a job up (`queue.find`), listing jobs by state, keeping finished jobs, retrying a dead job by its id, and taking jobs strictly in order (SQS's standard queues don't promise it). Unique jobs, limits, batches and the other features that keep values need locks and counters: give the store a Redis or a database for them with `store.with_coord(...)`.
 

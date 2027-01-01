@@ -1,0 +1,70 @@
+/*
+  What follows a job that ended for good, whoever ended it: its worker, a
+  person who cancels or deletes it, or the look for jobs whose worker stopped.
+*/
+
+import flows.batches.{batch_step}
+import flows.chains.{next_in_chain}
+import flows.sequences.{sequence_ended}
+import flows.workflows.{workflow_step_done}
+import jobs.jobs.{decode}
+import jobs.managing.{push}
+import stores.stores.{Store}
+
+// Whether anything waits for the end of a job with this meta.
+fn is_followed(meta: Map[String, String]) -> Bool {
+  for name in ["sequence", "chain", "chain_failure", "batch", "workflow"] {
+    if meta.has(name) {
+      return true
+    }
+  }
+  false
+}
+
+// Job `id` ended for good, done (`worked`) or not: its sequence goes on, its
+// chain's next job or `on_failure` is pushed, its batch and its workflow count
+// it.
+fn follow_up(s: Store, id: Int, meta: Map[String, String], worked: Bool) -> ! {
+  sequence_ended(s, id, meta)?
+  if worked {
+    match next_in_chain(meta) {
+      some(next) -> {
+        push(s, next)?
+        // The batch or workflow waits for the end of the chain.
+        return
+      }
+      none -> {}
+    }
+    workflow_step_done(s, meta)?
+  } else {
+    let failure = meta["chain_failure"] ?? ""
+    if failure != "" {
+      push(s, decode(failure)?)?
+    }
+  }
+  let batch = meta["batch"] ?? ""
+  if batch != "" {
+    batch_step(s, batch, id, worked)?
+  }
+}
+
+// The same for the jobs the store set aside as dead because their worker
+// stopped in their last try: how many.
+fn follow_lost(s: Store) -> Int {
+  let give = match s.lost {
+    some(f) -> f
+    none -> return 0
+  }
+  let lost = give() catch e {
+    print("queue: couldn't read the jobs lost with their worker: {e.message}")
+    return 0
+  }
+  for j in lost {
+    follow_up(s, j.id, j.meta, false) catch e { not_followed(j.id, e) }
+  }
+  lost.len()
+}
+
+fn not_followed(id: Int, e: Error) {
+  print("queue: job {id} ended, but what follows it couldn't be pushed: {e.message}")
+}

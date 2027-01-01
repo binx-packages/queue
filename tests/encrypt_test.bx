@@ -139,6 +139,12 @@ fn test_grouped_payloads_are_sealed_while_they_wait() -> ! {
   assert_eq(sshift("binx.group:k")? ?? "none", "none")
 }
 
+// The features that need locks, and the jobs lost with their worker, on a store
+// that seals what jobs carry.
+fn test_the_flows_of_an_encrypted_store() -> ! {
+  queue.check_store(queue.memory().encrypted(key_of(10))?)?
+}
+
 fn test_another_key_or_a_change_doesnt_open() -> ! {
   let raw = queue.memory()
   let s = raw.encrypted(key_of(5))?

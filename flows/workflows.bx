@@ -119,9 +119,9 @@ private fn has_cycle(steps: List[Step]) -> Bool {
 }
 
 // A step is done: the steps waiting only for it now are pushed.
-fn workflow_step_done(s: Store, j: Job) -> ! {
-  let id = j.meta["workflow"] ?? ""
-  let name = j.meta["workflow_step"] ?? ""
+fn workflow_step_done(s: Store, meta: Map[String, String]) -> ! {
+  let id = meta["workflow"] ?? ""
+  let name = meta["workflow_step"] ?? ""
   if id == "" or name == "" {
     return
   }

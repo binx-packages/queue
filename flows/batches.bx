@@ -4,7 +4,7 @@
 
 import crypto
 import json
-import jobs.jobs.{Job, decode, encode}
+import jobs.jobs.{Job, decode, encode, listed}
 import jobs.managing.{push, push_all}
 import stores.stores.{Coord, Store, need_coord}
 
@@ -189,7 +189,7 @@ fn number_of(v: String?) -> Int {
   (v ?? "0").to_int() ?? 0
 }
 
-private fn has_value(v: String?) -> Bool {
+fn has_value(v: String?) -> Bool {
   match v {
     some(_) -> true
     none -> false
@@ -206,22 +206,26 @@ fn batch_cancelled(s: Store, id: String) -> Bool {
   }
 }
 
-// A job of batch `id` ended: done (`ok`), or failed for good.
+// A job of batch `id` ended: done (`ok`), or failed for good. One that failed is
+// counted once, until `batch_again`.
 fn batch_step(s: Store, id: String, job_id: Int, ok: Bool) -> ! {
   let c = need_coord(s, "a batch")?
   let get = c.get
   let add = c.add
   let set = c.set
   let info = batch_info(get("binx.batch:{id}")?) ?? BatchInfo("", "", -1, false, "", "", "")
-  if info.total < 0 {
+  if info.total < 0 or has_value(get("binx.batch:{id}:finished")?) {
     return
   }
 
   if not ok {
+    if not c.lock("binx.batch:{id}:failed:{job_id}", BATCH_KEPT)? {
+      return
+    }
     let failed = add("binx.batch:{id}:failed", 1, BATCH_KEPT)?
     let before = get("binx.batch:{id}:failed_ids")? ?? ""
     set("binx.batch:{id}:failed_ids", if before == "" { "{job_id}" } else { "{before},{job_id}" }, BATCH_KEPT)?
-    if failed == 1 and info.catch_job != "" {
+    if failed == 1 and info.catch_job != "" and c.lock("binx.batch:{id}:caught", BATCH_KEPT)? {
       push(s, decode(info.catch_job)?)?
     }
   }
@@ -229,6 +233,27 @@ fn batch_step(s: Store, id: String, job_id: Int, ok: Bool) -> ! {
   if left <= 0 {
     batch_over(s, c, info)?
   }
+}
+
+/*
+  Before a job of batch `id` that had failed is tried again: the batch waits
+  for it again. Whether it was counted as failed. A batch that's over stays so,
+  and the job runs on its own.
+*/
+fn batch_again(s: Store, id: String, job_id: Int) -> Bool! {
+  let c = need_coord(s, "a batch")?
+  if not has_value(c.get("binx.batch:{id}")?) or has_value(c.get("binx.batch:{id}:finished")?) {
+    return false
+  }
+  let before = (c.get("binx.batch:{id}:failed_ids")? ?? "").split(",")
+  if not listed(before, "{job_id}") {
+    return false
+  }
+  c.set("binx.batch:{id}:failed_ids", before.filter(fn(x) => x != "{job_id}").join(","), BATCH_KEPT)?
+  let _ = c.add("binx.batch:{id}:pending", 1, BATCH_KEPT)?
+  let _ = c.add("binx.batch:{id}:failed", -1, BATCH_KEPT)?
+  c.unlock("binx.batch:{id}:failed:{job_id}")?
+  true
 }
 
 // Every job of the batch has ended: `then` if they all worked (or

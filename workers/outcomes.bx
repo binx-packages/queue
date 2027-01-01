@@ -5,12 +5,9 @@
 
 import crypto
 import time
-import flows.batches.{batch_step}
-import flows.chains.{next_in_chain}
-import flows.sequences.{sequence_moves_on}
-import flows.workflows.{workflow_step_done}
-import jobs.jobs.{Job, decode}
-import jobs.managing.{push}
+import flows.following.{follow_up, is_followed, not_followed}
+import jobs.jobs.{Job}
+import jobs.managing.{find}
 import stores.stores.{Finish, Store}
 import workers.workers.{Worker}
 
@@ -109,37 +106,19 @@ fn after_finish(w: Worker, j: Job, f: Finish, o: Outcome) {
       }
     }
   }
-  if f.state == stores.Ready {
+  if f.state == stores.Ready or not is_followed(j.meta) or not ended_so(w.store, j, f) {
     return
   }
 
-  follow_up(w.store, j, f.state == stores.Done) catch e {
-    print("queue: job {j.id} ended, but what follows it couldn't be pushed: {e.message}")
-  }
+  follow_up(w.store, j.id, j.meta, f.state == stores.Done) catch e { not_followed(j.id, e) }
 }
 
-private fn follow_up(s: Store, j: Job, worked: Bool) -> ! {
-  if j.meta.has("sequence") {
-    sequence_moves_on(s, j.meta)
-  }
-  if worked {
-    match next_in_chain(j) {
-      some(next) -> {
-        push(s, next)?
-        // The batch or workflow waits for the end of the chain.
-        return
-      }
-      none -> {}
-    }
-    workflow_step_done(s, j)?
-  } else {
-    let failure = j.meta["chain_failure"] ?? ""
-    if failure != "" {
-      push(s, decode(failure)?)?
-    }
-  }
-  let batch = j.meta["batch"] ?? ""
-  if batch != "" {
-    batch_step(s, batch, j.id, worked)?
+// Whether the job ended as this try says. One that took too long may have been
+// given to another worker, or set aside, and what follows it with it. A store
+// that can't tell (a broker, or the job is removed already) is believed.
+private fn ended_so(s: Store, j: Job, f: Finish) -> Bool {
+  match find(s, j.id) catch _ { none } {
+    some(st) -> st.state == f.state and st.attempt == j.attempt
+    none -> true
   }
 }

@@ -1,0 +1,248 @@
+/*
+  Checking what the jobs of a store do together: sequences and
+  batches, also when a worker's program stops, a job is cancelled or deleted
+  by hand, or a dead one is tried again.
+*/
+
+import time
+import checking.expecting.{expect, expect_int, expect_true, found}
+import flows.batches.{BatchStatus, batch, batch_status}
+import flows.chains.{chain}
+import jobs.answers.{fail_now}
+import jobs.jobs.{Job, job}
+import jobs.managing.{cancel, delete, push, retry}
+import stores.stores.{Finish, Store}
+import workers.workers.{Worker, worker}
+
+/*
+  Every one of these, on queues and keys that begin with `p`. All of them run,
+  and the failure names each difference, so a store's author sees them at once.
+*/
+fn check_flows(s: Store, p: String) -> ! {
+  let checks: List[fn(Store, String) -> !] = [
+    lost_once,
+    sequence_with_a_unique_job, sequence_after_a_lost_job, sequence_after_a_cancelled_job, sequence_after_a_retry,
+    batch_after_a_lost_job, batch_after_a_cancelled_job, batch_after_a_deleted_job, batch_after_a_retry,
+    batch_with_a_unique_job, chain_after_a_lost_job,
+  ]
+  var wrong: List[String] = []
+  for i, check in checks {
+    check(s, "{p}-{i}") catch e { wrong.push(e.message) }
+  }
+  if wrong.len() > 0 {
+    return Failed(wrong.join("\n"))
+  }
+}
+
+// ================================================================ what they use
+
+// A worker for the queue `q` whose jobs say on `ran` that they ran; the one
+// with the payload "bad" fails for good.
+private fn recording(s: Store, q: String, ran: Channel[String]) -> Worker {
+  worker(s).serve(q, 10).handle("check", fn(j: Job) -> ! {
+    if j.payload == "bad" {
+      return fail_now("bad")
+    }
+    ran.send(j.payload)
+  })
+}
+
+// What ran since the last look, in order: "one two".
+private fn all_of(ran: Channel[String]) -> String {
+  var out: List[String] = []
+  while true {
+    match ran.receive_within(0).value() {
+      some(x) -> out.push(x)
+      none -> return out.join(" ")
+    }
+  }
+}
+
+// Takes `n` jobs of `q` as a worker would whose program then stops, and has
+// them found: they're past their time limit (1 ms) by then.
+private fn lose(s: Store, q: String, n: Int) -> ! {
+  expect_int("jobs taken by a worker that stops", s.claim(q, n)?.len(), n)
+  time.sleep(30)
+  expect_true("lost jobs are found", s.rescue(0)? >= n)
+}
+
+// The store gives a job found dead once, whoever asks.
+private fn lost_once(s: Store, q: String) -> ! {
+  let give = match s.lost {
+    some(f) -> f
+    none -> return Failed("queue store check: the store needs `lost`, for what follows the jobs whose worker stopped")
+  }
+  let id = push(s, job("check", "x").on_queue(q).tries(1).with_timeout(1))?
+  lose(s, q, 1)?
+  // Those of the checks before this one come with it.
+  var got: List[Job] = []
+  for j in give()? {
+    if j.id == id {
+      got.push(j)
+    }
+  }
+  expect_int("jobs lost with their worker are given", got.len(), 1)
+  expect_int("the same job", got[0].id, id)
+  expect("whole", "{got[0].kind} {got[0].payload} {got[0].attempt}", "check x 1")
+  expect_int("once", give()?.len(), 0)
+}
+
+// ================================================================ sequences
+
+// Pushed twice with one unique key: the second push adds nothing, and nothing
+// waits for it.
+private fn sequence_with_a_unique_job(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let one = job("check", "one").on_queue(q).in_sequence(q).unique_by(q)
+  let id = push(s, one)?
+  expect_int("a unique job in sequence is added once", push(s, one)?, id)
+  let _ = push(s, job("check", "two").on_queue(q).in_sequence(q))?
+
+  let _ = recording(s, q, ran).drain()?
+  expect("a sequence goes on after a push that added nothing", all_of(ran), "one two")
+}
+
+// The worker of its first job stopped in the job's last try.
+private fn sequence_after_a_lost_job(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let _ = push(s, job("check", "one").on_queue(q).in_sequence(q).tries(1).with_timeout(1))?
+  lose(s, q, 1)?
+  let _ = push(s, job("check", "two").on_queue(q).in_sequence(q))?
+
+  let _ = recording(s, q, ran).drain()?
+  expect("a sequence goes on after a job lost with its worker", all_of(ran), "two")
+}
+
+// The third is cancelled while the first runs: the second still waits.
+private fn sequence_after_a_cancelled_job(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let _ = push(s, job("check", "one").on_queue(q).in_sequence(q))?
+  let running = s.claim(q, 1)?
+  let _ = push(s, job("check", "two").on_queue(q).in_sequence(q))?
+  let third = push(s, job("check", "three").on_queue(q).in_sequence(q))?
+  expect_true("a job in sequence is cancelled", cancel(s, third)?)
+
+  let _ = recording(s, q, ran).drain()?
+  expect("a sequence waits for its running job, whichever was cancelled", all_of(ran), "")
+  s.finish(running[0], Finish(stores.Ready, "", 3_600_000, true, 0, ""))?
+}
+
+// A dead job that's tried again was counted twice: two others ran together.
+private fn sequence_after_a_retry(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let w = recording(s, q, ran)
+  let bad = push(s, job("check", "bad").on_queue(q).in_sequence(q))?
+  let _ = w.drain()?
+  for _ in 0..2 {
+    expect_true("a dead job in sequence is tried again", retry(s, bad)?)
+    let _ = w.drain()?
+    expect("it runs again", found(s, bad)?.state.text(), "dead")
+  }
+
+  let _ = push(s, job("check", "one").on_queue(q).in_sequence(q))?
+  let _ = w.drain()?
+  expect("a sequence goes on after a retry", all_of(ran), "one")
+
+  let _ = push(s, job("check", "two").on_queue(q).in_sequence(q))?
+  let running = s.claim(q, 1)?
+  let _ = push(s, job("check", "three").on_queue(q).in_sequence(q))?
+  let _ = w.drain()?
+  expect("one at a time after a retry", all_of(ran), "")
+  s.finish(running[0], Finish(stores.Ready, "", 3_600_000, true, 0, ""))?
+}
+
+// ================================================================ batches and chains
+
+// Where a batch stands: -1 waiting when the store doesn't have it.
+private fn status(s: Store, id: String) -> BatchStatus! {
+  batch_status(s, id)? ?? BatchStatus(id, "", 0, -1, 0, 0, false, false, [])
+}
+
+// Where a batch stands, in one line.
+private fn standing(s: Store, id: String) -> String! {
+  let b = status(s, id)?
+  "pending {b.pending}, failed {b.failed}, done {b.done}, finished {b.finished}"
+}
+
+// A batch of one job, which tells when it fails and when it's over.
+private fn small_batch(s: Store, q: String) -> String! {
+  batch([job("check", "row").on_queue(q).tries(1).with_timeout(1)])
+    .then(job("check", "then").on_queue(q))
+    .catch(job("check", "catch").on_queue(q))
+    .finally(job("check", "finally").on_queue(q).delay(1))
+    .dispatch(s)
+}
+
+private fn batch_after_a_lost_job(s: Store, q: String) -> ! {
+  let id = small_batch(s, q)?
+  lose(s, q, 1)?
+  over(s, q, id, "after a job lost with its worker")
+}
+
+private fn batch_after_a_cancelled_job(s: Store, q: String) -> ! {
+  let id = small_batch(s, q)?
+  expect_true("a batch's job is cancelled", cancel(s, only_job(s, q)?)?)
+  over(s, q, id, "after a cancelled job")
+}
+
+private fn batch_after_a_deleted_job(s: Store, q: String) -> ! {
+  let id = small_batch(s, q)?
+  expect_true("a batch's job is deleted", delete(s, only_job(s, q)?)?)
+  over(s, q, id, "after a deleted job")
+}
+
+private fn only_job(s: Store, q: String) -> Int! {
+  let jobs = s.list(none, q, 1)?
+  expect_int("a batch's jobs", jobs.len(), 1)
+  jobs[0].id
+}
+
+// The batch ends: the jobs for a failure and for the end ran, once.
+private fn over(s: Store, q: String, id: String, when: String) -> ! {
+  let ran: Channel[String] = channel()
+  let w = recording(s, q, ran)
+  let _ = w.drain()?
+  time.sleep(20)
+  let _ = w.drain()?
+  expect("a batch ends {when}", standing(s, id)?, "pending 0, failed 1, done 0, finished true")
+  expect("what a batch pushes {when}", all_of(ran), "catch finally")
+}
+
+// A dead job that's tried again is one of the batch's again, and is counted once.
+private fn batch_after_a_retry(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let w = recording(s, q, ran)
+  let id = batch([job("check", "bad").on_queue(q), job("check", "late").on_queue(q).delay(3_600_000)])
+    .catch(job("check", "catch").on_queue(q)).finally(job("check", "finally").on_queue(q))
+    .dispatch(s)?
+  let _ = w.drain()?
+  expect("a batch with a dead job", standing(s, id)?, "pending 1, failed 1, done 0, finished false")
+  let bad = status(s, id)?.failed_ids
+  expect_int("the batch names its dead job", bad.len(), 1)
+
+  expect_true("a batch's dead job is tried again", retry(s, bad[0])?)
+  expect("a batch waits for it again", standing(s, id)?, "pending 2, failed 0, done 0, finished false")
+  let _ = w.drain()?
+  expect("it's counted once", standing(s, id)?, "pending 1, failed 1, done 0, finished false")
+  expect("and told once", all_of(ran), "catch")
+}
+
+// A push that adds nothing isn't waited for.
+private fn batch_with_a_unique_job(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let row = job("check", "row").on_queue(q).unique_by(q)
+  let id = batch([row, row]).then(job("check", "then").on_queue(q)).dispatch(s)?
+  let _ = recording(s, q, ran).drain()?
+  expect("a batch ends after a push that added nothing", standing(s, id)?, "pending 0, failed 0, done 2, finished true")
+  expect("and its `then` runs", all_of(ran), "row then")
+}
+
+private fn chain_after_a_lost_job(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let first = chain([job("check", "one").on_queue(q).tries(1).with_timeout(1), job("check", "two").on_queue(q)])
+    .on_failure(job("check", "failed").on_queue(q)).first()
+  let _ = push(s, first)?
+  lose(s, q, 1)?
+  let _ = recording(s, q, ran).drain()?
+  expect("a chain's on_failure is pushed after a job lost with its worker", all_of(ran), "failed")
+}

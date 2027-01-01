@@ -7,6 +7,7 @@ import cron
 import crypto
 import process
 import time
+import flows.following.{follow_lost}
 import jobs.jobs.{Job}
 import jobs.managing.{paused}
 import stores.stores.{Store, need_coord}
@@ -244,7 +245,8 @@ type Worker {
     var ran = 0
     var more = true
     while more {
-      more = false
+      // Jobs lost with their worker: what follows them may be due here.
+      more = follow_lost(w.store) > 0
       for q in w.queues {
         for name in q.names {
           if paused(w.store, name)? {

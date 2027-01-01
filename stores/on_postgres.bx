@@ -298,7 +298,7 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
         """
         update binx_jobs set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
-          finished_at = case when attempt >= max_attempts then now() end,
+          finished_at = null,
           unique_hold = case when attempt >= max_attempts and (hold_until is null or hold_until <= now()) then null else unique_hold end,
           run_at = now(),
           last_error = 'its worker stopped while running it'
@@ -333,6 +333,7 @@ private fn postgres_store(db: postgres.Conn, url: String) -> Store {
     },
     c,
     fn() {},
+    fn() -> List[Job]! { pg_lost(db) },
   )
 }
 
@@ -438,6 +439,24 @@ private fn pg_finish(db: postgres.Conn, j: Job, f: Finish) -> ! {
     """,
     ["{j.id}", f.state.text(), f.error, f.result, options_of(done), "{back}", "{f.retry_in_ms}", "{j.attempt}"],
   )?
+}
+
+// Jobs that `rescue` found dead have no end yet: given here, they get one.
+private fn pg_lost(db: postgres.Conn) -> List[Job]! {
+  let rows = db.query(
+    """
+    with lost as (
+      update binx_jobs set finished_at = now() where id in (
+        select id from binx_jobs where state = 'dead' and finished_at is null
+        for update skip locked
+      )
+      returning *
+    )
+    select {COLUMNS} from lost
+    """,
+    [],
+  )?
+  rows.map(fn(r) => pg_job(r))
 }
 
 private fn pg_change(db: postgres.Conn, id: Int, what: Change) -> Bool! {

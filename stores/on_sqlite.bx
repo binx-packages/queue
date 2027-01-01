@@ -322,7 +322,7 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
         """
         update binx_jobs set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
-          finished_at = case when attempt >= max_attempts then ?1 end,
+          finished_at = null,
           unique_hold = case when attempt >= max_attempts and (hold_until is null or hold_until <= ?1) then null else unique_hold end,
           run_at = ?1,
           last_error = 'its worker stopped while running it'
@@ -352,6 +352,7 @@ private fn sqlite_store(db: sqlite.Conn) -> Store {
     },
     c,
     fn() { hub.send(waking.Stop) },
+    fn() -> List[Job]! { sq_lost(db) },
   )
 }
 
@@ -474,6 +475,15 @@ private fn sq_finish(db: sqlite.Conn, j: Job, f: Finish) -> ! {
     [int_value(j.id), text_value(f.state.text()), text_value(f.error), text_value(f.result),
       text_value(options_of(done)), int_value(back), int_value(now), int_value(f.retry_in_ms), int_value(j.attempt)],
   )?
+}
+
+// Jobs that `rescue` found dead have no end yet: given here, they get one.
+private fn sq_lost(db: sqlite.Conn) -> List[Job]! {
+  let rows = db.query_with(
+    "update binx_jobs set finished_at = ?1 where state = 'dead' and finished_at is null returning {SQ_COLUMNS}",
+    [int_value(time.now().unix_ms())],
+  )?
+  rows.map(fn(r) => sq_job(r))
 }
 
 private fn sq_change(db: sqlite.Conn, hub: Channel[HubAsk], id: Int, what: Change) -> Bool! {

@@ -5,6 +5,7 @@
 import crypto
 import time
 import checking.expecting.{check_wake, expect, expect_int, expect_true, found}
+import checking.flows.{check_flows}
 import checking.unique.{check_unique_for}
 import jobs.jobs.{job}
 import jobs.managing.{clear, counts, find, list, push, push_all}
@@ -35,7 +36,10 @@ fn check_store(s: Store) -> ! {
   check_wall_clock(s, "{p}-i")?
   check_unique_for(s, "{p}-l")?
   match s.coord {
-    some(c) -> check_coord(c, p)?
+    some(c) -> {
+      check_coord(c, p)?
+      check_flows(s, "{p}-k")?
+    }
     none -> {}
   }
 }

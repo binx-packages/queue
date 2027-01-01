@@ -7,7 +7,9 @@ import time
 import checking.expecting.{check_wake, expect, expect_int, expect_true}
 import jobs.jobs.{Job, job}
 import jobs.managing.{push, push_all}
-import stores.stores.{Finish, Store}
+import stores.memory.{memory}
+import stores.stores.{Finish, Store, need_coord}
+import workers.workers.{worker}
 
 /*
   Checks a store built on a message broker (SQS, Beanstalkd, RabbitMQ,
@@ -22,6 +24,8 @@ import stores.stores.{Finish, Store}
     - done and dead jobs don't come back
     - a job whose worker stops is given again once its time limit is over
       (the broker's own visibility timeout or time-to-run)
+    - one whose worker stopped in its last try is dead, and the store's
+      `lost` gives it once
 
   and leaves out what a broker can't do: looking a job up, listing jobs by
   state, keeping finished ones, retrying a dead one by its id, and taking
@@ -38,6 +42,7 @@ import stores.stores.{Finish, Store}
 fn check_broker(s: Store) -> ! {
   let p = "check-{crypto.random_bytes(4).hex()}"
   broker_arrives_whole(s, "{p}-a")?
+  broker_lost(s, "{p}-g")?
   broker_queues_and_delays(s, "{p}-b")?
   broker_retries(s, "{p}-c")?
   broker_done_and_dead(s, "{p}-d")?
@@ -169,4 +174,47 @@ private fn broker_redelivers(s: Store, q: String) -> ! {
   finish(first, Finish(stores.Done, "", 0, true, 0, ""))?
   finish(again[0], Finish(stores.Done, "", 0, true, 0, ""))?
   expect_int("then it's gone", claim_within(s, q, 1, 1_500)?.len(), 0)
+}
+
+private fn broker_lost(s: Store, q: String) -> ! {
+  let lost = match s.lost {
+    some(f) -> f
+    none -> return Failed("queue store check: the store needs `lost`, for what follows the jobs whose worker stopped")
+  }
+  let claim = s.claim
+  let rescue = s.rescue
+  var j = job("check", "x").on_queue(q).tries(1).with_timeout(1_000)
+  j.meta["seen"] = "1"
+  let id = push(s, j)?
+  expect_int("the job arrives", claim_within(s, q, 1, 5_000)?.len(), 1)
+
+  // Its worker stopped, in its last try.
+  var gone: List[Job] = []
+  let until = time.now_ms() + 15_000
+  while gone.len() == 0 and time.now_ms() < until {
+    time.sleep(200)
+    let _ = rescue(0)?
+    expect_int("a job lost in its last try isn't taken again", claim(q, 1)?.len(), 0)
+    gone = lost()?
+  }
+  expect_int("a job lost in its last try is given by `lost`", gone.len(), 1)
+  expect_int("the same job", gone[0].id, id)
+  expect("with its meta", gone[0].meta["seen"] ?? "", "1")
+  expect_int("once", lost()?.len(), 0)
+
+  // With locks and counters from elsewhere, its sequence goes on.
+  let with = s.with_coord(need_coord(memory(), "a job in sequence")?)
+  let _ = push(with, job("check", "one").on_queue(q).in_sequence(q).tries(1).with_timeout(1_000))?
+  expect_int("a job in sequence arrives", claim_within(s, q, 1, 5_000)?.len(), 1)
+  let _ = push(with, job("check", "two").on_queue(q).in_sequence(q))?
+  let ran: Channel[String] = channel()
+  let w = worker(with).serve(q, 10).handle("check", fn(x: Job) -> ! { ran.send(x.payload) })
+  var next = ""
+  let give_up = time.now_ms() + 15_000
+  while next == "" and time.now_ms() < give_up {
+    let _ = rescue(0)?
+    let _ = w.drain()?
+    next = ran.receive_within(200).value() ?? ""
+  }
+  expect("a sequence goes on after a job lost with its worker", next, "two")
 }

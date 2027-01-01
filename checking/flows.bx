@@ -1,5 +1,5 @@
 /*
-  Checking what the jobs of a store do together: sequences and
+  Checking what the jobs of a store do together: groups, sequences and
   batches, also when a worker's program stops, a job is cancelled or deleted
   by hand, or a dead one is tried again.
 */
@@ -8,7 +8,7 @@ import time
 import checking.expecting.{expect, expect_int, expect_true, found}
 import flows.batches.{BatchStatus, batch, batch_status}
 import flows.chains.{chain}
-import jobs.answers.{fail_now}
+import jobs.answers.{fail_now, release}
 import jobs.jobs.{Job, job}
 import jobs.managing.{cancel, delete, push, retry}
 import stores.stores.{Finish, Store}
@@ -21,6 +21,7 @@ import workers.workers.{Worker, worker}
 fn check_flows(s: Store, p: String) -> ! {
   let checks: List[fn(Store, String) -> !] = [
     lost_once,
+    group_tried_again, group_held_back, group_lost_with_its_worker,
     sequence_with_a_unique_job, sequence_after_a_lost_job, sequence_after_a_cancelled_job, sequence_after_a_retry,
     batch_after_a_lost_job, batch_after_a_cancelled_job, batch_after_a_deleted_job, batch_after_a_retry,
     batch_with_a_unique_job, chain_after_a_lost_job,
@@ -85,6 +86,70 @@ private fn lost_once(s: Store, q: String) -> ! {
   expect_int("the same job", got[0].id, id)
   expect("whole", "{got[0].kind} {got[0].payload} {got[0].attempt}", "check x 1")
   expect_int("once", give()?.len(), 0)
+}
+
+// ================================================================ groups
+
+// The payloads were taken from the group by its first try, and only that one
+// had them: the next found none, and the job said "done".
+private fn group_tried_again(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let w = worker(s).serve(q, 10).handle("check", fn(j: Job) -> ! {
+    ran.send("{j.attempt}:{j.payload}")
+    match j.attempt {
+      1 -> release(0)
+      2 -> fail_now("its last try")
+      _ -> {}
+    }
+  })
+
+  let id = push(s, job("check", "a").on_queue(q).grouped(q, 0, 10))?
+  push(s, job("check", "b").on_queue(q).grouped(q, 0, 10))?
+  let _ = w.drain()?
+  expect("a group's job has its payloads at every try", all_of(ran), "1:[\"a\",\"b\"] 2:[\"a\",\"b\"]")
+
+  // Dead, and tried again by hand.
+  expect_true("a group's dead job is tried again", retry(s, id)?)
+  let _ = w.drain()?
+  expect("a group's job has its payloads when it's tried again by hand", all_of(ran), "1:[\"a\",\"b\"] 2:[\"a\",\"b\"]")
+  expect("a group's job ends", found(s, id)?.state.text(), "dead")
+}
+
+// Held back by a limit, then run.
+private fn group_held_back(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let kind = "{q}-kind"
+  let w = worker(s).serve(q, 10).limit(kind, 1, 200).handle(kind, fn(j: Job) -> ! { ran.send(j.payload) })
+  push_first(s, kind, q)?
+  let id = push(s, job(kind, "a").on_queue(q).grouped(q, 0, 10))?
+
+  let until = time.now_ms() + 5_000
+  while found(s, id)?.state != stores.Done and time.now_ms() < until {
+    let _ = w.drain()?
+    time.sleep(20)
+  }
+  expect("a group's job held back by a limit keeps its payloads", all_of(ran), "first [\"a\"]")
+}
+
+// The job that uses up the limit, and runs before the group's.
+private fn push_first(s: Store, kind: String, q: String) -> ! {
+  let _ = push(s, job(kind, "first").on_queue(q).at(time.now().add_seconds(-60)))?
+}
+
+// The program of its worker stopped after it took the payloads.
+private fn group_lost_with_its_worker(s: Store, q: String) -> ! {
+  let ran: Channel[String] = channel()
+  let _ = push(s, job("check", "a").on_queue(q).with_timeout(300).grouped(q, 0, 10))?
+  var stopping = s
+  stopping.finish = fn(_j: Job, _f: Finish) -> ! { Failed("the program stopped") }
+  let _ = recording(stopping, q, ran).drain()?
+  let _ = all_of(ran)
+
+  time.sleep(350)
+  let _ = s.rescue(0)?
+  let w = worker(s).serve(q, 10).handle("check", fn(j: Job) -> ! { ran.send("{j.attempt}:{j.payload}") })
+  let _ = w.drain()?
+  expect("a group's job has its payloads after its worker stopped", all_of(ran), "2:[\"a\"]")
 }
 
 // ================================================================ sequences

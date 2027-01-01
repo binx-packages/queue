@@ -294,7 +294,7 @@ queue.job("notify", message).grouped("digest-{user}", 60_000, 100) // gathered, 
 
 - `without_overlapping(key)`: while a job of the key runs, the others wait (Laravel's `WithoutOverlapping`).
 - `in_sequence(key)`: one job of the key at a time, in the order they were pushed: a customer's orders, an account's ledger. When one ends for good, however that is, the next goes. A dead or cancelled one that's tried again (`queue.retry`) takes a new place, at the end, since the ones after it may have run.
-- `grouped(key, wait_ms, max)`: collected with the others of the key and run as one job, `wait_ms` after the first arrives or as soon as there are `max`. The handler gets a JSON list of their payloads: 100 notifications become one digest (Asynq's group aggregation).
+- `grouped(key, wait_ms, max)`: collected with the others of the key and run as one job, `wait_ms` after the first arrives or as soon as there are `max`. The handler gets a JSON list of their payloads: 100 notifications become one digest (Asynq's group aggregation). Every try of that job gets the same payloads, also after a crash.
 
 
 ## Middleware and events
@@ -470,7 +470,7 @@ fn test_my_store() -> ! {
 }
 ```
 
-`check_store` checks every rule the workers rely on: claiming in order, uniqueness, finishing, retrying, listing, rescuing stuck jobs, waking, and locks and counters. With those, it also checks sequences, chains and batches from end to end, also when a worker is lost. A store that can't keep locks and counters can borrow them from another: `store.with_coord(other.coord ?? ...)`.
+`check_store` checks every rule the workers rely on: claiming in order, uniqueness, finishing, retrying, listing, rescuing stuck jobs, waking, and locks and counters. With those, it also checks groups, sequences, chains and batches from end to end, also when a worker is lost. A store that can't keep locks and counters can borrow them from another: `store.with_coord(other.coord ?? ...)`.
 
 ### Stores on a message broker
 

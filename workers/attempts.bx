@@ -6,7 +6,7 @@
 import process
 import time
 import flows.batches.{batch_cancelled, number_of}
-import flows.groups.{group_payload}
+import flows.groups.{group_payload, group_saved}
 import flows.sequences.{sequence_turn}
 import jobs.jobs.{Job}
 import stores.stores.{Finish, need_coord}
@@ -59,8 +59,15 @@ fn attempt(w: Worker, j: Job, done: Channel[Int]) {
   }
 
   let f = finish_of(w, job, outcome)
-  match save(w, job, f) {
-    ok -> after_finish(w, job, f, outcome)
+  var ended = job
+  if f.state == stores.Done {
+    ended.meta.remove("group_items")
+  }
+  match save(w, ended, f) {
+    ok -> {
+      group_saved(w.store, job)
+      after_finish(w, job, f, outcome)
+    }
     // The store is gone: the job stays running, and is rescued later.
     err(e) -> print("queue: couldn't record job {job.id}: {e.message}")
   }
@@ -124,7 +131,10 @@ private fn before_run(w: Worker, j: Job, held: List[String]) -> Before! {
 
   if j.meta.has("group_of") {
     match group_payload(w.store, j)? {
-      some(p) -> job.payload = p
+      some(p) -> {
+        job.payload = p
+        job.meta["group_items"] = p
+      }
       none -> return Before(Outcome("skip", "", 0, ""), locks, job)
     }
   }

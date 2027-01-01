@@ -4,6 +4,7 @@
 
 import base64
 import crypto
+import flows.groups.{GROUP_TAKEN}
 import jobs.jobs.{Job}
 import stores.stores.{Finish, State, Store, Stored}
 
@@ -101,6 +102,18 @@ extend Store {
           }
           out
         }
+        // Of the values, only a group's payloads are what jobs carry.
+        let set = c.set
+        let get = c.get
+        sc.set = fn(k: String, value: String, ms: Int) -> ! {
+          set(k, if k.starts_with(GROUP_TAKEN) { seal(key, value) } else { value }, ms)
+        }
+        sc.get = fn(k: String) -> String?! {
+          match get(k)? {
+            none -> none
+            some(v) -> if k.starts_with(GROUP_TAKEN) { unseal(key, v)? } else { v }
+          }
+        }
         s.coord = sc
       }
     }
@@ -114,13 +127,19 @@ private fn seal(key: Bytes, text: String) -> String {
   "enc1:" + base64.encode(nonce + sealed)
 }
 
-// A job with its payload and its chain sealed.
+// What a job carries in its meta: the rest of its chain, and the payloads of a
+// group's job.
+let SEALED_META = ["chain", "group_items"]
+
+// A job with its payload, its chain and its group's payloads sealed.
 private fn seal_job(key: Bytes, j: Job) -> Job {
   var x = j
   x.payload = seal(key, j.payload)
-  match j.meta["chain"] {
-    some(c) -> x.meta["chain"] = seal(key, c)
-    none -> {}
+  for name in SEALED_META {
+    match j.meta[name] {
+      some(text) -> x.meta[name] = seal(key, text)
+      none -> {}
+    }
   }
   x
 }
@@ -128,10 +147,7 @@ private fn seal_job(key: Bytes, j: Job) -> Job {
 private fn unseal_job(key: Bytes, j: Job) -> Job! {
   var x = j
   x.payload = unseal(key, j.payload)?
-  match j.meta["chain"] {
-    some(c) -> x.meta["chain"] = unseal(key, c)?
-    none -> {}
-  }
+  x.meta = unseal_meta(key, j.meta)?
   x
 }
 
@@ -139,11 +155,19 @@ private fn unseal_stored(key: Bytes, st: Stored) -> Stored! {
   var x = st
   x.payload = unseal(key, st.payload)?
   x.result = unseal(key, st.result)?
-  match st.meta["chain"] {
-    some(c) -> x.meta["chain"] = unseal(key, c)?
-    none -> {}
-  }
+  x.meta = unseal_meta(key, st.meta)?
   x
+}
+
+private fn unseal_meta(key: Bytes, meta: Map[String, String]) -> Map[String, String]! {
+  var out = meta
+  for name in SEALED_META {
+    match meta[name] {
+      some(text) -> out[name] = unseal(key, text)?
+      none -> {}
+    }
+  }
+  out
 }
 
 private fn unseal(key: Bytes, text: String) -> String! {

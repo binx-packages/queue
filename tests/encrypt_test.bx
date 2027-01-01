@@ -139,6 +139,29 @@ fn test_grouped_payloads_are_sealed_while_they_wait() -> ! {
   assert_eq(sshift("binx.group:k")? ?? "none", "none")
 }
 
+// A group's payloads are kept until its job is done: sealed, with the job and
+// in the copy beside the group.
+fn test_grouped_payloads_are_sealed_between_tries() -> ! {
+  let raw = queue.memory()
+  let s = raw.encrypted(key_of(9))?
+  let c = raw.coord ?? panic("the memory store has locks and counters")
+  let id = queue.push(s, queue.job("digest", "secret").grouped("g", 0, 10))?
+  let said: Channel[String] = channel()
+  let w = queue.worker(s).handle("digest", fn(j: queue.Job) -> ! {
+    said.send(j.payload)
+    said.send(c.get("binx.group_taken:g:{j.id}")? ?? "no copy")
+    return queue.release(60_000)
+  })
+
+  let _ = w.drain()?
+  assert_eq(said.receive_within(0).value() ?? "", "[\"secret\"]")
+  assert_eq((said.receive_within(0).value() ?? "").starts_with("enc1:"), true)
+  assert_eq(raw_of(s, id)?.state, queue.Ready)
+  assert_eq((raw_of(raw, id)?.meta["group_items"] ?? "").starts_with("enc1:"), true)
+  assert_eq(raw_of(s, id)?.meta["group_items"] ?? "", "[\"secret\"]")
+  assert_eq(c.get("binx.group_taken:g:{id}")? ?? "gone", "gone")
+}
+
 // The features that need locks, and the jobs lost with their worker, on a store
 // that seals what jobs carry.
 fn test_the_flows_of_an_encrypted_store() -> ! {

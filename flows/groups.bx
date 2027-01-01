@@ -34,15 +34,46 @@ fn gather(s: Store, j: Job) -> Int! {
   0
 }
 
-// The payloads a group's job runs on, as a JSON list; none when another
-// job of the group took them first.
+/*
+  The payloads a group's job runs on, as a JSON list; none when another job of
+  the group took them first. Its first try takes them from the group, for good;
+  the tries after it find them with the job (`group_items`, saved with how each
+  try ended), or, when that try's worker stopped before it saved anything, in a
+  copy kept beside the group.
+*/
 fn group_payload(s: Store, j: Job) -> String?! {
-  let key = j.meta["group_of"] ?? ""
+  let with_it = j.meta["group_items"] ?? ""
+  if with_it != "" {
+    return with_it
+  }
   let c = need_coord(s, "a grouped job")?
-  let take = c.take
-  let items = take("binx.group:{key}")?
+  let copy = c.get(taken_key(j))? ?? ""
+  if copy != "" {
+    return copy
+  }
+
+  let items = c.take("binx.group:{j.meta["group_of"] ?? ""}")?
   if items.len() == 0 {
     return none
   }
-  json.encode(items)
+  let text = json.encode(items)
+  c.set(taken_key(j), text, BATCH_KEPT)?
+  text
+}
+
+// The end of a try of `j` is saved, and its payloads with it: the copy goes.
+fn group_saved(s: Store, j: Job) {
+  if j.meta.has("group_items") {
+    match s.coord {
+      some(c) -> c.forget(taken_key(j)) catch _ {}
+      none -> {}
+    }
+  }
+}
+
+// Where the payloads that a group's job took are kept until its first end.
+let GROUP_TAKEN = "binx.group_taken:"
+
+private fn taken_key(j: Job) -> String {
+  "{GROUP_TAKEN}{j.meta["group_of"] ?? ""}:{j.id}"
 }
